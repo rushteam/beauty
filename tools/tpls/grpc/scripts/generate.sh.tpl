@@ -14,7 +14,7 @@ fi
 
 # 更新依赖
 echo "📦 更新buf依赖..."
-buf mod update
+buf dep update
 
 # 生成代码
 echo "📦 生成Go代码..."

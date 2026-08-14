@@ -40,6 +40,20 @@ type Cmd struct {
 	ClientFrame uint64  `json:"client_frame,omitempty"`
 }
 
+// ClientMsg 客户端上行:cmd 或 ack(可靠语义,WS 上同连接)。
+type ClientMsg struct {
+	Kind string         `json:"kind"` // "cmd" | "ack"
+	Cmd  *Cmd           `json:"cmd,omitempty"`
+	Ack  *replicate.Ack `json:"ack,omitempty"`
+}
+
+// ServerMsg 服务器下行:delta(可丢)或 catchup(需可靠,此处同 WS 发送)。
+type ServerMsg struct {
+	Kind    string                  `json:"kind"` // "delta" | "catchup"
+	Delta   *replicate.Delta        `json:"delta,omitempty"`
+	CatchUp *replicate.CatchUpBatch `json:"catchup,omitempty"`
+}
+
 type Entity struct {
 	ID string  `json:"id"`
 	X  float64 `json:"x"`
@@ -140,6 +154,7 @@ func main() {
 	world := newWorld()
 	clock := inputclock.New()
 	projector := replicate.NewProjector[string](replicate.Config{})
+	tracks := sync.Map{} // player → *replicate.ViewerTrack
 	comp := &lagcomp.Compensator[map[string]Entity]{Clock: clock, Ring: world.snaps, Tick: tickRate}
 
 	room := gameloop.New(tickRate,
@@ -158,6 +173,9 @@ func main() {
 		}
 		world.Join(player, sp.X, sp.Y)
 		defer world.Leave(player)
+		tr, _ := tracks.LoadOrStore(player, replicate.NewViewerTrack(replicate.NewJournal(64)))
+		track := tr.(*replicate.ViewerTrack)
+		defer tracks.Delete(player)
 
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
@@ -179,7 +197,8 @@ func main() {
 					}
 					visible := tk.index.Nearby(px, py, aoiRadius, player)
 					delta := projector.Project(tk.frame, player, visible, tk.dirty, tk.removed, tk.lookup)
-					if err := c.WriteJSON(ctx, delta); err != nil {
+					track.RecordSent(delta)
+					if err := c.WriteJSON(ctx, ServerMsg{Kind: "delta", Delta: &delta}); err != nil {
 						cancel()
 						return
 					}
@@ -188,17 +207,34 @@ func main() {
 		}()
 
 		for {
-			var cmd Cmd
-			if err := c.ReadJSON(ctx, &cmd); err != nil {
+			var msg ClientMsg
+			if err := c.ReadJSON(ctx, &msg); err != nil {
 				return err
 			}
-			room.PushInput(gameloop.PlayerInput[Cmd]{
-				Player: player, Input: cmd, ClientFrame: cmd.ClientFrame,
-			})
-			if cmd.ClientFrame > 0 {
-				if _, _, ok := comp.WorldAt(player, cmd.ClientFrame); ok {
-					// 演示:延迟补偿查询可用(命中判定等业务在此使用)
+			switch msg.Kind {
+			case "ack":
+				if msg.Ack == nil {
+					continue
 				}
+				batch := track.OnAck(*msg.Ack)
+				if len(batch.Deltas) > 0 {
+					if err := c.WriteJSON(ctx, ServerMsg{Kind: "catchup", CatchUp: &batch}); err != nil {
+						return err
+					}
+				}
+			case "", "cmd":
+				cmd := Cmd{}
+				if msg.Cmd != nil {
+					cmd = *msg.Cmd
+				}
+				room.PushInput(gameloop.PlayerInput[Cmd]{
+					Player: player, Input: cmd, ClientFrame: cmd.ClientFrame,
+				})
+				if cmd.ClientFrame > 0 {
+					_, _, _ = comp.WorldAt(player, cmd.ClientFrame)
+				}
+			default:
+				continue
 			}
 		}
 	}))
@@ -255,12 +291,13 @@ func runBot(ctx context.Context, url, player string) (bool, error) {
 
 	var gotBaseline bool
 	for {
-		var d replicate.Delta
-		if err := wsjson.Read(ctx, c, &d); err != nil {
+		var msg ServerMsg
+		if err := wsjson.Read(ctx, c, &msg); err != nil {
 			return gotBaseline, err
 		}
-		if d.Baseline {
+		if msg.Kind == "delta" && msg.Delta != nil && msg.Delta.Baseline {
 			gotBaseline = true
+			_ = wsjson.Write(ctx, c, ClientMsg{Kind: "ack", Ack: &replicate.Ack{LastFrame: msg.Delta.Frame}})
 			break
 		}
 	}

@@ -22,16 +22,43 @@ type Challenge struct {
 	ExpiresAt int64  `json:"exp"`
 }
 
-// NewChallenge 为令牌签发一个无状态 PoW 挑战（HMAC 签名，绑定令牌与过期时间）。
-// 自定义 ChallengeHandler 时也可调用它。
+const (
+	minPoWBits = 1
+	maxPoWBits = 30
+)
+
+// NewChallenge 用默认难度为令牌签发一个无状态 PoW 挑战（HMAC 签名，绑定令牌与过期时间）。
 func (g *Guard) NewChallenge(tokenID string) Challenge {
+	return g.newChallenge(tokenID, g.o.powBits)
+}
+
+// ChallengeFor 按 WithPoWDifficulty 的策略为该判定签发挑战，未配置策略时用默认难度。
+// 自定义 ChallengeHandler 时也可调用它。
+func (g *Guard) ChallengeFor(v *Verdict) Challenge {
+	bits := g.o.powBits
+	if g.o.powPolicy != nil {
+		bits = min(max(g.o.powPolicy(v), minPoWBits), maxPoWBits)
+	}
+	return g.newChallenge(v.TokenID, bits)
+}
+
+// ScaledPoW 返回按风险分加难度的策略：bits = base + Score/pointsPerBit，上限 maxBits。
+// 例如 ScaledPoW(14, 22, 10)：30 分 17 比特，60 分 20 比特。
+func ScaledPoW(base, maxBits, pointsPerBit int) func(*Verdict) int {
+	if pointsPerBit <= 0 {
+		pointsPerBit = 1
+	}
+	return func(v *Verdict) int { return min(base+v.Score/pointsPerBit, maxBits) }
+}
+
+func (g *Guard) newChallenge(tokenID string, bits int) Challenge {
 	exp := time.Now().Add(g.o.powTTL).Unix()
-	body := tokenID + "|" + strconv.FormatInt(exp, 10) + "|" + strconv.Itoa(g.o.powBits) + "|" + rand.Text()[:8]
+	body := tokenID + "|" + strconv.FormatInt(exp, 10) + "|" + strconv.Itoa(bits) + "|" + rand.Text()[:8]
 	enc := base64.RawURLEncoding.EncodeToString([]byte(body))
 	return Challenge{
 		Type:      "pow",
 		Challenge: enc + "." + powMAC(g.keys[0].pow, enc),
-		Bits:      g.o.powBits,
+		Bits:      bits,
 		ExpiresAt: exp,
 	}
 }

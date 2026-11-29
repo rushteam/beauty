@@ -1,6 +1,8 @@
 package botguard
 
 import (
+	"errors"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -20,6 +22,8 @@ const (
 
 // Signals 是供规则评估的风险信号。
 type Signals struct {
+	// TokenID 令牌标识；签发令牌阶段为空。
+	TokenID     string
 	Flags       uint32
 	Behavior    Behavior
 	Fingerprint string
@@ -30,9 +34,11 @@ type Signals struct {
 	// IPMismatch 当前 IP 与令牌签发时不在同一网段。移动网络下较常见，宜低权重。
 	IPMismatch bool
 	TokenAge   time.Duration
-	// RecentRequests 当前指纹（无指纹时按令牌）本分钟内的请求数。
-	RecentRequests int64
-	RateLimited    bool
+	// RateCounts 各频控维度在当前窗口内的计数，键为 RateLimit.Name。
+	RateCounts map[string]int64
+	// RateExceeded 超限的维度名；RateLimited 表示至少一个维度超限。
+	RateExceeded []string
+	RateLimited  bool
 }
 
 // Has 判断是否带有某个环境异常位。
@@ -85,6 +91,17 @@ var botUAMarkers = []string{
 	"python-requests", "python-urllib", "aiohttp", "httpx", "curl/", "wget/",
 	"go-http-client", "java/", "apache-httpclient", "node-fetch", "undici", "axios/",
 	"libwww-perl", "bot/", "spider", "crawler",
+}
+
+// ErrBotUserAgent 由 DenyBotUserAgent 返回。
+var ErrBotUserAgent = errors.New("botguard: bot user agent")
+
+// DenyBotUserAgent 是可用于 WithIssueGate 的准入策略：UA 为空或命中爬虫库标识时拒绝签发令牌。
+func DenyBotUserAgent(_ *http.Request, s *Signals) error {
+	if IsBotUserAgent(s.UserAgent) {
+		return ErrBotUserAgent
+	}
+	return nil
 }
 
 // IsBotUserAgent 判断 UA 是否为空或命中常见自动化 / 爬虫库标识。服务端可独立判断，不依赖 SDK 上报。

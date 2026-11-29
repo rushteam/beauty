@@ -287,8 +287,8 @@ func TestMonitorAndOffModes(t *testing.T) {
 	}
 }
 
-func TestFingerprintRateLimit(t *testing.T) {
-	g := newGuard(t, WithFingerprintRateLimit(3), WithThresholds(30, 70))
+func TestTokenRateLimitTriggersChallenge(t *testing.T) {
+	g := newGuard(t, WithRateLimits(PerToken(3, time.Minute)))
 	grant := issue(t, g, "fp1")
 	var last *httptest.ResponseRecorder
 	for range 4 {
@@ -296,6 +296,141 @@ func TestFingerprintRateLimit(t *testing.T) {
 	}
 	if last.Code != http.StatusPreconditionRequired {
 		t.Fatalf("got %d", last.Code)
+	}
+}
+
+func TestRotatingFingerprintStillLimitedPerToken(t *testing.T) {
+	var seen *Verdict
+	g := newGuard(t,
+		WithRateLimits(PerToken(2, time.Minute), PerFingerprint(2, time.Minute)),
+		WithOnVerdict(func(_ *http.Request, v *Verdict) { seen = v }))
+	grant := issue(t, g, "")
+	for i := range 3 {
+		serve(g, signed(t, http.MethodGet, "/x", "", grant, humanPayload("fp-"+string(rune('a'+i)))))
+	}
+	if seen.Signals == nil || !seen.Signals.RateLimited || seen.Signals.RateExceeded[0] != "token" {
+		t.Fatalf("signals %+v", seen.Signals)
+	}
+	if seen.Signals.RateCounts["fingerprint"] != 1 {
+		t.Fatalf("fingerprint count = %d", seen.Signals.RateCounts["fingerprint"])
+	}
+}
+
+func TestIssueRateLimitAndGate(t *testing.T) {
+	g := newGuard(t, WithIssueRateLimits(PerIP(2, time.Minute)), WithIssueGate(DenyBotUserAgent))
+	post := func(ua string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/t", strings.NewReader(`{"fp":"abc"}`))
+		req.Header.Set("User-Agent", ua)
+		rec := httptest.NewRecorder()
+		g.TokenHandler().ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := post("curl/8.4.0"); rec.Code != http.StatusForbidden {
+		t.Fatalf("bot ua: got %d", rec.Code)
+	}
+	for i := range 2 {
+		if rec := post(browserUA); rec.Code != http.StatusOK {
+			t.Fatalf("issue#%d: got %d", i, rec.Code)
+		}
+	}
+	rec := post(browserUA)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "60" {
+		t.Fatalf("over limit: got %d retry=%q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+
+	g.SetMode(ModeMonitor)
+	if rec := post(browserUA); rec.Code != http.StatusOK {
+		t.Fatalf("monitor mode should not enforce issue limits: got %d", rec.Code)
+	}
+}
+
+func TestMaxChallengesEscalates(t *testing.T) {
+	g := newGuard(t, WithMaxChallenges(2))
+	grant := issue(t, g, "fp1")
+	codes := make([]int, 0, 3)
+	for range 3 {
+		codes = append(codes, serve(g, signed(t, http.MethodGet, "/x", "", grant, humanPayload("fp-other"))).Code)
+	}
+	want := []int{http.StatusPreconditionRequired, http.StatusPreconditionRequired, http.StatusForbidden}
+	for i := range want {
+		if codes[i] != want[i] {
+			t.Fatalf("codes = %v, want %v", codes, want)
+		}
+	}
+}
+
+func TestScaledPoWDifficulty(t *testing.T) {
+	g := newGuard(t, WithPoWDifficulty(ScaledPoW(4, 9, 10)))
+	if c := g.ChallengeFor(&Verdict{TokenID: "t", Score: 40}); c.Bits != 8 {
+		t.Fatalf("score 40 bits = %d", c.Bits)
+	}
+	if c := g.ChallengeFor(&Verdict{TokenID: "t", Score: 200}); c.Bits != 9 {
+		t.Fatalf("capped bits = %d", c.Bits)
+	}
+	if c := newGuard(t, WithPoWDifficulty(func(*Verdict) int { return 99 })).ChallengeFor(&Verdict{}); c.Bits != maxPoWBits {
+		t.Fatalf("clamped bits = %d", c.Bits)
+	}
+}
+
+func TestIPBindingGranularity(t *testing.T) {
+	g := newGuard(t, WithIPBinding(32, 0))
+	if got := g.ipPrefix("203.0.113.7"); got != "203.0.113.7/32" {
+		t.Fatalf("v4 = %q", got)
+	}
+	if got := g.ipPrefix("2001:db8::1"); got != "" {
+		t.Fatalf("v6 binding should be off, got %q", got)
+	}
+}
+
+func TestTrustedProxyIP(t *testing.T) {
+	fn, err := TrustedProxyIP("", "10.0.0.0/8", "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, remote, xff, want string
+	}{
+		{"untrusted peer ignores header", "198.51.100.9:1234", "1.1.1.1", "198.51.100.9"},
+		{"spoofed leftmost ignored", "10.0.0.5:443", "6.6.6.6, 203.0.113.8", "203.0.113.8"},
+		{"skip chained proxies", "10.0.0.5:443", "203.0.113.8, 10.1.1.1, 192.0.2.1", "203.0.113.8"},
+		{"no header falls back to peer", "10.0.0.5:443", "", "10.0.0.5"},
+		{"garbage stops at last trusted hop", "10.0.0.5:443", "203.0.113.8, not-an-ip", "10.0.0.5"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.RemoteAddr = tc.remote
+			if tc.xff != "" {
+				r.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			if got := fn(r); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if _, err := TrustedProxyIP(""); err == nil {
+		t.Fatal("empty trusted list accepted")
+	}
+	if _, err := TrustedProxyIP("", "not-a-cidr"); err == nil {
+		t.Fatal("invalid cidr accepted")
+	}
+}
+
+func TestOptionValidation(t *testing.T) {
+	store := kvstore.NewMemory()
+	defer store.Stop()
+	bad := map[string]Option{
+		"pow bits":     WithPoW(0, time.Minute),
+		"ip bits":      WithIPBinding(33, 48),
+		"thresholds":   WithThresholds(80, 70),
+		"rate name":    WithRateLimits(RateLimit{Name: "Bad Name", Limit: 1, Window: time.Second, Key: func(*http.Request, *Signals) string { return "" }}),
+		"rate nil key": WithRateLimits(RateLimit{Name: "x", Limit: 1, Window: time.Second}),
+		"dup rate":     WithIssueRateLimits(PerIP(1, time.Minute), PerIP(2, time.Minute)),
+	}
+	for name, opt := range bad {
+		if _, err := New(store, masterKey, opt); err == nil {
+			t.Fatalf("%s: invalid option accepted", name)
+		}
 	}
 }
 

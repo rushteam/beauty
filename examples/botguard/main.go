@@ -43,6 +43,9 @@ func main() {
 		botguard.WithDeceive(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, map[string]any{"items": []string{"sample-1", "sample-2"}})
 		})),
+		// 反向代理后：ipFn, _ := botguard.TrustedProxyIP("", "10.0.0.0/8")，再加 botguard.WithClientIP(ipFn)
+		botguard.WithIssueGate(botguard.DenyBotUserAgent),
+		botguard.WithPoWDifficulty(botguard.ScaledPoW(14, 20, 10)),
 	)
 	if err != nil {
 		panic(err)

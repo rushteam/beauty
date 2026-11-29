@@ -65,6 +65,9 @@ a_bogus / X-Bogus 一类的 Web 防重放与反自动化方案，内置浏览器
 - **请求绑定签名**：载荷经会话密钥加密，AAD = SHA256(method, path, 排序 query, body)，篡改即失败。默认 AES-GCM（`v1`），`WithCipher` / `WithAcceptCiphers` 可换成魔改算法并在轮换期同时验旧算法；浏览器侧 `BotGuard.registerCipher`
 - **防重放**：时间窗口 + Nonce（kvstore SetNX）
 - **风险评分**：指纹/行为/环境/UA/频控规则可替换；分级处置 放行 / PoW 挑战 / 蜜罐 / 拦截
+- **多维频控**：`WithRateLimits(PerToken, PerIP, PerFingerprint, 自定义 RateLimit)`，超限计入风险分；令牌签发单独 `WithIssueRateLimits`（超限 429）与准入 `WithIssueGate`（如 `DenyBotUserAgent`）
+- **挑战策略**：`WithPoWDifficulty(ScaledPoW(...))` 按风险分调难度；`WithMaxChallenges` 限制单令牌挑战次数，超过转蜜罐/拦截
+- **真实 IP**：`ipFn, _ := TrustedProxyIP("", "10.0.0.0/8")` 配合 `WithClientIP(ipFn)`，只信任可信代理追加的 XFF；`WithIPBinding(v4, v6)` 调整令牌绑定网段
 - **一键降级**：`SetMode(ModeMonitor)` 只观测不拦截，`ModeOff` 全关
 
 ```go

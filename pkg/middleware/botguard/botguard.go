@@ -38,9 +38,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -161,6 +159,9 @@ func New(store kvstore.Store, masterKey []byte, opts ...Option) (*Guard, error) 
 	if o.rotateAfter == 0 {
 		o.rotateAfter = o.tokenTTL / 2
 	}
+	if err := o.validate(); err != nil {
+		return nil, err
+	}
 	active, ciphers, err := collectCiphers(o)
 	if err != nil {
 		return nil, err
@@ -223,6 +224,9 @@ func (g *Guard) Middleware() func(http.Handler) http.Handler {
 			}
 
 			v := g.evaluate(r, time.Now())
+			if mode == ModeEnforce && v.Action == ActionChallenge {
+				g.limitChallenges(r.Context(), v)
+			}
 			if v.Failure == "" && v.TokenAge >= g.o.rotateAfter {
 				w.Header().Set(refreshHeader, "1")
 			}
@@ -242,7 +246,7 @@ func (g *Guard) Middleware() func(http.Handler) http.Handler {
 				} else {
 					writeJSON(w, http.StatusPreconditionRequired, map[string]any{
 						"code": "challenge",
-						"pow":  g.NewChallenge(v.TokenID),
+						"pow":  g.ChallengeFor(v),
 					})
 				}
 			case ActionDeceive:
@@ -336,26 +340,17 @@ func (g *Guard) evaluate(r *http.Request, now time.Time) *Verdict {
 	// 5. 环境风险评估
 	ip := o.clientIP(r)
 	s := &Signals{
+		TokenID:             claims.ID,
 		Flags:               p.Flags,
 		Behavior:            p.Behavior,
 		Fingerprint:         p.Fingerprint,
 		UserAgent:           r.UserAgent(),
 		IP:                  ip,
 		FingerprintMismatch: claims.Fingerprint != "" && claims.Fingerprint != p.Fingerprint,
-		IPMismatch:          claims.IPNet != "" && claims.IPNet != ipPrefix(ip),
+		IPMismatch:          claims.IPNet != "" && claims.IPNet != g.ipPrefix(ip),
 		TokenAge:            v.TokenAge,
 	}
-	if o.rateLimit > 0 {
-		key := p.Fingerprint
-		if key == "" {
-			key = "t:" + claims.ID
-		}
-		n, err := g.store.Incr(ctx, "bg:r:"+key+":"+strconv.FormatInt(now.Unix()/60, 10), 1, 2*time.Minute)
-		if err == nil {
-			s.RecentRequests = n
-			s.RateLimited = n > int64(o.rateLimit)
-		}
-	}
+	g.applyRateLimits(ctx, r, s, o.rateLimits, "r", now)
 	v.Signals = s
 	for _, rule := range o.rules {
 		if rule.Match(s) {
@@ -379,6 +374,23 @@ func (g *Guard) evaluate(r *http.Request, now time.Time) *Verdict {
 		v.Action = ActionAllow
 	}
 	return v
+}
+
+// limitChallenges 统计令牌在有效期内被下发挑战的次数，超过 WithMaxChallenges 后升级为高风险处置。
+// 只在实际下发挑战时调用（Enforce 模式），Monitor 模式不计数。
+func (g *Guard) limitChallenges(ctx context.Context, v *Verdict) {
+	if g.o.maxChallenges <= 0 {
+		return
+	}
+	n, err := g.store.Incr(ctx, "bg:pc:"+v.TokenID, 1, g.o.tokenTTL)
+	if err != nil || n <= int64(g.o.maxChallenges) {
+		return
+	}
+	v.Reasons = append(v.Reasons, "challenge_exhausted")
+	v.Action = ActionBlock
+	if g.o.deceive != nil {
+		v.Action = ActionDeceive
+	}
 }
 
 // challengeCleared 判断该令牌是否已通过挑战（之前通过 / 本次携带有效 PoW / 外部验证码）。
@@ -415,14 +427,6 @@ func readBody(r *http.Request, limit int64) ([]byte, string) {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	return body, ""
-}
-
-func defaultClientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }
 
 func defaultReject(w http.ResponseWriter, _ *http.Request, v *Verdict) {

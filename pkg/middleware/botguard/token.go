@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"time"
 )
 
@@ -40,7 +41,7 @@ func (g *Guard) IssueToken(r *http.Request, fingerprint string) (Grant, error) {
 		ID:          rand.Text(),
 		IssuedAt:    now.Unix(),
 		ExpiresAt:   now.Add(g.o.tokenTTL).Unix(),
-		IPNet:       ipPrefix(g.o.clientIP(r)),
+		IPNet:       g.ipPrefix(g.o.clientIP(r)),
 		Fingerprint: fingerprint,
 	}
 	raw, err := json.Marshal(c)
@@ -79,7 +80,8 @@ func (g *Guard) openToken(tok string) (*tokenClaims, *keyset, error) {
 
 // TokenHandler 令牌下发接口（POST，body: {"fp":"<指纹哈希>"}）。
 // 响应 {"token","key","exp","now"}，now 为服务端毫秒时间，SDK 用它校准时钟。
-// 该接口本身应叠加 IP 级限流（pkg/middleware/ratelimit），防止批量刷令牌。
+// 签发前依次执行 WithIssueGate（拒绝返回 403）与 WithIssueRateLimits（超限返回 429）。
+// 模式为 ModeOff 时仍会签发，但跳过准入与频控。
 func (g *Guard) TokenHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -93,6 +95,19 @@ func (g *Guard) TokenHandler() http.Handler {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || len(req.Fingerprint) > 128 {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request"})
 			return
+		}
+		if mode := g.Mode(); mode != ModeOff {
+			s := &Signals{IP: g.o.clientIP(r), Fingerprint: req.Fingerprint, UserAgent: r.UserAgent()}
+			if g.o.issueGate != nil && g.o.issueGate(r, s) != nil && mode == ModeEnforce {
+				writeJSON(w, http.StatusForbidden, map[string]string{"code": "denied"})
+				return
+			}
+			retry := g.applyRateLimits(r.Context(), r, s, g.o.issueLimits, "i", time.Now())
+			if s.RateLimited && mode == ModeEnforce {
+				w.Header().Set("Retry-After", strconv.Itoa(int((retry+time.Second-1)/time.Second)))
+				writeJSON(w, http.StatusTooManyRequests, map[string]string{"code": "rate_limited"})
+				return
+			}
 		}
 		grant, err := g.IssueToken(r, req.Fingerprint)
 		if err != nil {
@@ -114,16 +129,20 @@ func sessionKey(root []byte, tokenID string) []byte {
 	return mac.Sum(nil)
 }
 
-// ipPrefix 把 IP 归一到网段（IPv4 /24、IPv6 /48），容忍同一网络内的地址漂移。
-func ipPrefix(ip string) string {
+// ipPrefix 按 WithIPBinding 把 IP 归一到网段，容忍同一网络内的地址漂移。
+// 对应协议族的位数为 0 时返回空串，表示不绑定。
+func (g *Guard) ipPrefix(ip string) string {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
 		return ""
 	}
 	addr = addr.Unmap()
-	bits := 48
+	bits := g.o.ipV6Bits
 	if addr.Is4() {
-		bits = 24
+		bits = g.o.ipV4Bits
+	}
+	if bits == 0 {
+		return ""
 	}
 	p, err := addr.Prefix(bits)
 	if err != nil {

@@ -1,6 +1,7 @@
 package botguard
 
 import (
+	"errors"
 	"net/http"
 	"time"
 )
@@ -25,11 +26,17 @@ type options struct {
 	rules       []Rule
 	challengeAt int
 	blockAt     int
-	rateLimit   int
+	rateLimits  []RateLimit
+	issueLimits []RateLimit
+	issueGate   func(*http.Request, *Signals) error
+	ipV4Bits    int
+	ipV6Bits    int
 
-	powBits int
-	powTTL  time.Duration
-	passTTL time.Duration
+	powBits       int
+	powPolicy     func(*Verdict) int
+	powTTL        time.Duration
+	passTTL       time.Duration
+	maxChallenges int
 
 	cipher Cipher
 	accept []Cipher
@@ -43,23 +50,46 @@ type options struct {
 
 func defaults() *options {
 	return &options{
-		tokenTTL:    30 * time.Minute,
-		window:      60 * time.Second,
-		maxBody:     1 << 20,
-		tokenHeader: "X-Guard-Token",
-		tokenCookie: "bg_token",
-		signHeader:  "X-Guard-Sign",
-		powHeader:   "X-Guard-PoW",
-		clientIP:    defaultClientIP,
-		rules:       DefaultRules(),
-		challengeAt: 30,
-		blockAt:     70,
-		rateLimit:   120,
-		powBits:     16,
-		powTTL:      2 * time.Minute,
-		passTTL:     10 * time.Minute,
-		onReject:    defaultReject,
+		tokenTTL:      30 * time.Minute,
+		window:        60 * time.Second,
+		maxBody:       1 << 20,
+		tokenHeader:   "X-Guard-Token",
+		tokenCookie:   "bg_token",
+		signHeader:    "X-Guard-Sign",
+		powHeader:     "X-Guard-PoW",
+		clientIP:      defaultClientIP,
+		rules:         DefaultRules(),
+		challengeAt:   30,
+		blockAt:       70,
+		rateLimits:    DefaultRateLimits(),
+		issueLimits:   DefaultIssueRateLimits(),
+		ipV4Bits:      24,
+		ipV6Bits:      48,
+		powBits:       16,
+		powTTL:        2 * time.Minute,
+		passTTL:       10 * time.Minute,
+		maxChallenges: 5,
+		onReject:      defaultReject,
 	}
+}
+
+func (o *options) validate() error {
+	if err := validateRateLimits(o.rateLimits); err != nil {
+		return err
+	}
+	if err := validateRateLimits(o.issueLimits); err != nil {
+		return err
+	}
+	if o.powBits < minPoWBits || o.powBits > maxPoWBits {
+		return errors.New("botguard: PoW bits must be within [1, 30]")
+	}
+	if o.ipV4Bits < 0 || o.ipV4Bits > 32 || o.ipV6Bits < 0 || o.ipV6Bits > 128 {
+		return errors.New("botguard: IP binding bits out of range")
+	}
+	if o.challengeAt > o.blockAt {
+		return errors.New("botguard: challenge threshold must not exceed block threshold")
+	}
+	return nil
 }
 
 // Option 配置 Guard。
@@ -117,9 +147,16 @@ func WithSkipPrefixes(prefixes ...string) Option {
 	return func(o *options) { o.skipPrefixes = append(o.skipPrefixes, prefixes...) }
 }
 
-// WithClientIP 自定义客户端 IP 提取（如信任网关的 X-Forwarded-For），默认取 RemoteAddr。
+// WithClientIP 自定义客户端 IP 提取，默认取 RemoteAddr。
+// 反向代理后用 TrustedProxyIP 生成，不要直接信任 X-Forwarded-For 最左边的值。
 func WithClientIP(fn func(*http.Request) string) Option {
 	return func(o *options) { o.clientIP = fn }
+}
+
+// WithIPBinding 令牌绑定的网段粒度，默认 IPv4 /24、IPv6 /48。传 0 关闭该协议族的绑定。
+// 不一致时只命中 ip_changed 规则（默认 10 分）；需要硬绑定可追加一条高分规则。
+func WithIPBinding(v4Bits, v6Bits int) Option {
+	return func(o *options) { o.ipV4Bits, o.ipV6Bits = v4Bits, v6Bits }
 }
 
 // WithRules 替换风险规则集，默认 DefaultRules()。可 append(botguard.DefaultRules(), myRule...)。
@@ -130,15 +167,38 @@ func WithThresholds(challenge, block int) Option {
 	return func(o *options) { o.challengeAt, o.blockAt = challenge, block }
 }
 
-// WithFingerprintRateLimit 单指纹每分钟请求数上限，超过命中 rate_exceeded 规则。默认 120，0 关闭。
-func WithFingerprintRateLimit(perMinute int) Option {
-	return func(o *options) { o.rateLimit = perMinute }
+// WithRateLimits 替换业务请求的频控维度，默认 DefaultRateLimits()。
+// 超限命中 rate_exceeded 规则，不直接拒绝。不传参数表示关闭。
+func WithRateLimits(limits ...RateLimit) Option {
+	return func(o *options) { o.rateLimits = limits }
 }
 
-// WithPoW 设置工作量证明难度（前导零比特数，默认 16，约 6.5 万次哈希）与挑战有效期。
+// WithIssueRateLimits 替换令牌签发的频控维度，默认 DefaultIssueRateLimits()。
+// 超限时 TokenHandler 返回 429。不传参数表示关闭。
+func WithIssueRateLimits(limits ...RateLimit) Option {
+	return func(o *options) { o.issueLimits = limits }
+}
+
+// WithIssueGate 签发令牌前的准入检查，返回非 nil 时 TokenHandler 返回 403。
+// Signals 只有 IP、Fingerprint、UserAgent。可用 DenyBotUserAgent，或自行接验证码票据校验。
+func WithIssueGate(fn func(*http.Request, *Signals) error) Option {
+	return func(o *options) { o.issueGate = fn }
+}
+
+// WithPoW 设置工作量证明的默认难度（前导零比特数 1~30，默认 16，约 6.5 万次哈希）与挑战有效期。
 func WithPoW(bits int, ttl time.Duration) Option {
 	return func(o *options) { o.powBits, o.powTTL = bits, ttl }
 }
+
+// WithPoWDifficulty 按判定结果决定难度，如风险分越高难度越大。返回值会被截断到 [1, 30]。
+// 可用 ScaledPoW 生成。
+func WithPoWDifficulty(fn func(*Verdict) int) Option {
+	return func(o *options) { o.powPolicy = fn }
+}
+
+// WithMaxChallenges 单个令牌在有效期内最多被下发多少次挑战，超过后按高风险处置
+// （配置了 WithDeceive 走蜜罐，否则拦截）。默认 5，0 表示不限。
+func WithMaxChallenges(n int) Option { return func(o *options) { o.maxChallenges = n } }
 
 // WithChallengePassTTL 通过挑战后该令牌免挑战的时长，默认 10 分钟。
 func WithChallengePassTTL(d time.Duration) Option { return func(o *options) { o.passTTL = d } }

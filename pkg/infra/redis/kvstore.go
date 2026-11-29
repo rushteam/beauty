@@ -23,6 +23,7 @@ return v`)
 
 // Store 用 Redis 实现 pkg/kvstore.Store,给 counter/cooldown/idempotency 等原语一个
 // 跨实例共享的后端(替代它们默认的单进程内存实现)。所有方法都是原子操作。
+// Valkey 兼容 RESP,用同一个 go-redis 客户端和本类型即可,不需要单独实现。
 //
 // 零值不可用,用 NewStore / NewStoreFromConfig 构造。
 type Store struct {

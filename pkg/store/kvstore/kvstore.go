@@ -11,9 +11,9 @@
 // Store(WithStore)后所有状态操作路由到后端,store 错误经各原语的 WithOnStoreError
 // 钩子上报并安全降级。
 //
-// 本包只定义接口 + 提供内存实现 Memory(供测试/单机用)。真实后端(Redis)由使用方
-// 实现——见各方法注释里标注的对应 Redis 命令。遵循 beauty 纯标准库约定,不引入
-// 任何后端 SDK 依赖。
+// 本包只定义接口 + 提供内存实现 Memory(供测试/单机用),不引入后端 SDK。
+// 共享实现见 pkg/infra/redis.Store(Redis 与 Valkey)、pkg/infra/etcd.Store、
+// pkg/infra/consul.Store。Nacos 配置中心没有 CAS、TTL 和原子自增,不能实现本接口。
 package kvstore
 
 import (

@@ -1,3 +1,8 @@
+// Package nacos 提供 Nacos 命名与配置客户端。
+//
+// 配置接口只有发布、读取和删除，没有 CAS、TTL 和原子自增，
+// 不能实现 pkg/store/kvstore.Store。跨实例的 nonce、计数和幂等请用
+// pkg/infra/redis（Redis 与 Valkey）、pkg/infra/etcd 或 pkg/infra/consul。
 package nacos
 
 import (

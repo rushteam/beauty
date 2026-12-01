@@ -66,6 +66,7 @@ cd contrib/gorm && go test ./...
 | [`contrib/memoryvector`](memoryvector) | 胶水:Embedder + vector → `llm/agent/memory.Store`(语义长期记忆) | llm + vector |
 | [`contrib/mcp`](mcp) | Model Context Protocol:把服务暴露成 AI 工具(server)+ 消费(client),struct→schema 自动反射 | modelcontextprotocol/go-sdk |
 | [`contrib/mcpagent`](mcpagent) | 胶水:把 `mcp` 的远程工具桥接成 `llm/agent.Tool`,喂给 agent.Runner 的工具循环 | llm + mcp + go-sdk |
+| [`contrib/mcpauth`](mcpauth) | 胶水:用核心 `pkg/middleware/auth` 的 Authenticator/Authorizer 保护 MCP 端点,工具里 `auth.GetUserFromContext` 取用户 | 核心 + mcp + go-sdk |
 | [`contrib/wasm`](wasm) | WebAssembly 插件运行时(wazero):沙箱化 wasm 模块 + host functions + "HTTP 中间件即 wasm" | tetratelabs/wazero |
 | [`contrib/proxywasm`](proxywasm) | Proxy-Wasm ABI v0.2.1 兼容:Higress/Envoy 生态 WASM 插件无需修改即可作为 Beauty HTTP 中间件运行;HTTP Filter 子集(header/body/log/properties/send_local_response) | tetratelabs/wazero |
 | [`contrib/s3blob`](s3blob) | `pkg/store/blob.Bucket` 的 S3 实现(AWS S3 / MinIO / R2 / OSS / COS 等 S3 协议存储):桶内前缀隔离、Range 下载、预签名直链 | minio/minio-go/v7 |
@@ -92,6 +93,7 @@ TLS 钩子(本地联调暂用 `replace`,发布前去掉);`contrib/gorm`、`contr
 `contrib/elasticsearch`、`contrib/llm`、`contrib/vector`、`contrib/mcp` 不依赖核心,可完全独立使用
 (其中 `llm`/`vector` 纯标准库、零外部依赖;`mcp` 的 `Service` 结构上满足 `beauty.Service`)。
 `contrib/mcpagent` 不依赖核心,但依赖 `llm` 与 `mcp`(胶水模块,`go.mod` 用 `replace` 本地联调)。
+`contrib/mcpauth` 依赖核心与 `mcp`(胶水模块),让 `mcp` 本身保持不依赖核心。
 `contrib/wasm` 不依赖核心,仅依赖 wazero(纯 Go),可独立使用。
 
 ## 版本

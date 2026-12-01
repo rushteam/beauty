@@ -102,6 +102,15 @@ func(ctx context.Context, req *mcp.CallToolRequest, in OrderIn) (*mcp.CallToolRe
 > 必须用 `mcp.RequireBearerToken`(或 SDK 的 `auth.RequireBearerToken`)。换成其它鉴权中间件
 > 虽然也能挡住请求,但 TokenInfo 不会进入 context:`TokenInfoFrom` 返回 nil,会话-用户绑定也失效。
 
+**复用 beauty 核心的认证/授权**:已经用 `pkg/middleware/auth` 保护普通 HTTP 接口的,
+不要为 MCP 再写一套,用胶水模块 [`contrib/mcpauth`](../mcpauth):同一个 `Authenticator` 校验 token、
+同一个 `Authorizer` 按工具授权,工具里用 `auth.GetUserFromContext(ctx)` 取用户。
+
+```go
+srv.AddReceivingMiddleware(mcpauth.Middleware(authz))
+mux.Handle("/mcp", mcpauth.RequireAuth(authn, opts)(mcp.HTTPHandler(srv)))
+```
+
 **Client:连受保护的 server**
 
 ```go
@@ -113,6 +122,9 @@ sess, _ := mcp.DialHTTP(ctx, "my-agent", "https://api.example.com/mcp", mcp.With
 // 或自带 http.Client(超时、代理、mTLS、自定义 RoundTripper 塞固定 token 等)
 sess, _ = mcp.DialHTTP(ctx, "my-agent", endpoint, mcp.WithHTTPClient(hc))
 ```
+
+`DialOption` 只开放这两项;需要 SDK 传输层的其它参数(重试次数、关闭独立 SSE 流等)时,
+自建 `StreamableClientTransport` 并用 `mcp.Connect` 连接。
 
 ## 边界
 

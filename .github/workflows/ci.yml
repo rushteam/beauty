@@ -68,6 +68,7 @@ jobs:
           - llmsession
           - mcp
           - mcpagent
+          - mcpauth
           - mdrt
           - memoryvector
           - modbus

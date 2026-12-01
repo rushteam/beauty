@@ -44,6 +44,23 @@ mcp.AddTool(srv, &mcp.Tool{Name: "place_order"},
     })
 ```
 
+## stdio 场景(可选)
+
+stdio 请求不经 HTTP,没有 Bearer token。需要区分用户时,启动时用同一个认证器校验环境变量里的 token,
+把用户固定注入:
+
+```go
+u, err := mcpauth.UserFromEnv(ctx, authn, "EXCHANGE_TOKEN") // 未设置返回 ErrNoToken
+if err != nil {
+    log.Fatal(err)
+}
+srv.AddReceivingMiddleware(mcpauth.Middleware(authz, mcpauth.WithUser(u)))
+app := beauty.New(beauty.WithService(mcp.NewStdioService(srv, "exchange")))
+```
+
+不配置 `WithUser` 时行为不变。`WithUser` 只作用于非 HTTP 请求,误配在 HTTP 服务上也不会让未认证请求冒用该身份。
+token 只在启动时校验一次。可选登录、CLI 预登录等写法见 [docs/mcp-auth.md](../../docs/mcp-auth.md)。
+
 ## 映射规则
 
 | beauty | MCP |
@@ -54,7 +71,7 @@ mcp.AddTool(srv, &mcp.Tool{Name: "place_order"},
 | `BearerTokenOptions.Scopes` | 需**全部**具备的角色,缺任一 → 403 |
 | `Authorizer.Authorize(ctx, user, 资源, 动作)` | `tools/call`→工具名、`resources/read`→URI、`prompts/get`→提示名;动作为方法名 |
 
-- 配了 `Authorizer` 但请求没有用户(未经 `RequireAuth`,如 stdio / InMemory)时一律拒绝(fail-closed)。
+- 配了 `Authorizer` 但请求没有用户(未经 `RequireAuth`,也未配置 `WithUser`)时一律拒绝(fail-closed)。
 - 列举类方法(`tools/list` 等)不做过滤。
 - 未装 `Middleware` 时,也可在工具里用 `mcpauth.UserFrom(mcp.TokenInfoFrom(req))` 取用户。
 - `auth.User` 不带过期时间(过期由认证器校验),`TokenInfo.Expiration` 填为当前请求的短有效期。

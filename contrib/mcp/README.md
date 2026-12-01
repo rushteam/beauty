@@ -56,7 +56,8 @@ res, _ := sess.CallTool(ctx, &mcp.CallToolParams{Name: "get_price", Arguments: m
 
 遵循 [MCP Authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization):
 MCP server 是 OAuth 2.1 **资源服务器**,只校验 token;签发 token 的授权服务器(Keycloak、Auth0、
-Casdoor、自建…)由你提供。stdio 传输不走 OAuth,按规范用环境变量传凭证。
+Casdoor、自建…)由你提供。stdio 传输不走 OAuth,按规范用环境变量传凭证(可选,见 `contrib/mcpauth`)。
+各部署场景的选型与完整写法见 [docs/mcp-auth.md](../../docs/mcp-auth.md)。
 
 **Server:校验 Bearer token + 暴露受保护资源元数据(RFC 9728)**
 

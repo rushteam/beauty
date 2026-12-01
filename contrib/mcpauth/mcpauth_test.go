@@ -25,7 +25,7 @@ func newAuthn() *auth.StaticTokenAuthenticator {
 }
 
 // newServer:whoami 回显 ctx 里的 auth.User;delete 只允许 admin。
-func newServer(authz auth.Authorizer) *mcp.Server {
+func newServer(authz auth.Authorizer, opts ...mcpauth.Option) *mcp.Server {
 	s := mcp.NewServer("mcpauth-test", "1.0.0")
 	mcp.AddTool(s, &mcp.Tool{Name: "whoami"},
 		func(ctx context.Context, _ *mcp.CallToolRequest, _ emptyIn) (*mcp.CallToolResult, any, error) {
@@ -39,8 +39,23 @@ func newServer(authz auth.Authorizer) *mcp.Server {
 		func(context.Context, *mcp.CallToolRequest, emptyIn) (*mcp.CallToolResult, any, error) {
 			return mcp.Text("deleted"), nil, nil
 		})
-	s.AddReceivingMiddleware(mcpauth.Middleware(authz))
+	s.AddReceivingMiddleware(mcpauth.Middleware(authz, opts...))
 	return s
+}
+
+// connectInMemory 以进程内传输连接(与 stdio 一样不经 HTTP)。
+func connectInMemory(t *testing.T, s *mcp.Server) *mcp.ClientSession {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ct, st := sdk.NewInMemoryTransports()
+	go func() { _ = s.Run(ctx, st) }()
+	sess, err := mcp.Connect(ctx, "client", ct)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { sess.Close() })
+	return sess
 }
 
 func newAuthz() *auth.RoleBasedAuthorizer {
@@ -126,24 +141,57 @@ func TestMiddleware_UserInContextAndAuthorize(t *testing.T) {
 
 // 无 token 的传输(InMemory/stdio)上:配置了 Authorizer 则 fail-closed,未配置则放行且无用户。
 func TestMiddleware_NoUser(t *testing.T) {
-	connect := func(authz auth.Authorizer) *mcp.ClientSession {
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
-		ct, st := sdk.NewInMemoryTransports()
-		go func() { _ = newServer(authz).Run(ctx, st) }()
-		sess, err := mcp.Connect(ctx, "client", ct)
-		if err != nil {
-			t.Fatalf("connect: %v", err)
-		}
-		t.Cleanup(func() { sess.Close() })
-		return sess
-	}
-
-	if _, err := call(connect(newAuthz()), "whoami"); err == nil {
+	if _, err := call(connectInMemory(t, newServer(newAuthz())), "whoami"); err == nil {
 		t.Fatal("配置 Authorizer 但无用户时应拒绝")
 	}
-	if got, err := call(connect(nil), "whoami"); err != nil || got != "anonymous" {
+	if got, err := call(connectInMemory(t, newServer(nil)), "whoami"); err != nil || got != "anonymous" {
 		t.Fatalf("未配置 Authorizer 时 whoami = %q, %v", got, err)
+	}
+}
+
+func TestWithUser_Stdio(t *testing.T) {
+	t.Setenv("MCP_TOKEN", "bob-token")
+	bob, err := mcpauth.UserFromEnv(context.Background(), newAuthn(), "MCP_TOKEN")
+	if err != nil {
+		t.Fatalf("UserFromEnv: %v", err)
+	}
+
+	sess := connectInMemory(t, newServer(newAuthz(), mcpauth.WithUser(bob)))
+	if got, err := call(sess, "whoami"); err != nil || got != "bob" {
+		t.Fatalf("whoami = %q, %v", got, err)
+	}
+	if _, err := call(sess, "delete"); err == nil {
+		t.Fatal("固定用户 bob(viewer)调用 delete 应被拒绝")
+	}
+}
+
+// 误把 WithUser 配在没有 RequireAuth 的 HTTP 服务上时,HTTP 请求不能冒用固定用户。
+func TestWithUser_NotAppliedToHTTP(t *testing.T) {
+	alice := auth.NewUser("alice", "Alice", []string{"admin"})
+	srv := httptest.NewServer(mcp.HTTPHandler(newServer(newAuthz(), mcpauth.WithUser(alice))))
+	t.Cleanup(srv.Close)
+
+	sess, err := mcp.DialHTTP(context.Background(), "client", srv.URL)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { sess.Close() })
+	if _, err := call(sess, "whoami"); err == nil {
+		t.Fatal("HTTP 请求不应回落到 WithUser 的固定用户")
+	}
+}
+
+func TestUserFromEnv_Errors(t *testing.T) {
+	ctx := context.Background()
+
+	t.Setenv("MCP_TOKEN", "")
+	if _, err := mcpauth.UserFromEnv(ctx, newAuthn(), "MCP_TOKEN"); !errors.Is(err, mcpauth.ErrNoToken) {
+		t.Fatalf("未设置时应返回 ErrNoToken, got %v", err)
+	}
+
+	t.Setenv("MCP_TOKEN", "nope")
+	if _, err := mcpauth.UserFromEnv(ctx, newAuthn(), "MCP_TOKEN"); !errors.Is(err, auth.ErrInvalidToken) {
+		t.Fatalf("无效 token 应包裹 auth.ErrInvalidToken, got %v", err)
 	}
 }
 

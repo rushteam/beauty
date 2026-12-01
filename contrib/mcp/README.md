@@ -30,7 +30,7 @@ mcp.AddTool(srv, &mcp.Tool{Name: "get_price", Description: "查询交易对最�
 **远程(Streamable HTTP)**——挂到 beauty webserver:
 
 ```go
-mux.Handle("/mcp", mcp.HTTPHandler(srv)) // 鉴权由外层中间件负责(policy)
+mux.Handle("/mcp", mcp.HTTPHandler(srv)) // 需要授权见下文「授权(OAuth)」
 app := beauty.New(beauty.WithWebServer(":8080", mux))
 ```
 
@@ -52,8 +52,70 @@ tools, _ := sess.ListTools(ctx, nil)
 res, _ := sess.CallTool(ctx, &mcp.CallToolParams{Name: "get_price", Arguments: map[string]any{"symbol": "BTC_USDT"}})
 ```
 
+## 授权(OAuth)
+
+遵循 [MCP Authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization):
+MCP server 是 OAuth 2.1 **资源服务器**,只校验 token;签发 token 的授权服务器(Keycloak、Auth0、
+Casdoor、自建…)由你提供。stdio 传输不走 OAuth,按规范用环境变量传凭证。
+
+**Server:校验 Bearer token + 暴露受保护资源元数据(RFC 9728)**
+
+```go
+base := "https://api.example.com"
+
+// 校验逻辑是 policy:JWT 验签 / token introspection 都行。
+verify := func(ctx context.Context, token string, r *http.Request) (*mcp.TokenInfo, error) {
+    claims, err := parseJWT(token)
+    if err != nil {
+        return nil, fmt.Errorf("%w: %v", mcp.ErrInvalidToken, err) // → 401
+    }
+    return &mcp.TokenInfo{
+        UserID:     claims.Subject,    // 非空时 SDK 会把会话绑定到该用户,防会话劫持
+        Scopes:     claims.Scopes,
+        Expiration: claims.ExpiresAt,  // 必填,零值一律 401
+    }, nil
+}
+
+mux.Handle(mcp.ProtectedResourceMetadataPath, mcp.ProtectedResourceMetadataHandler(&mcp.ProtectedResourceMetadata{
+    Resource:             base + "/mcp",
+    AuthorizationServers: []string{"https://auth.example.com"},
+    ScopesSupported:      []string{"mcp:tools"},
+}))
+mux.Handle("/mcp", mcp.RequireBearerToken(verify, &mcp.BearerTokenOptions{
+    ResourceMetadataURL: base + mcp.ProtectedResourceMetadataPath, // 写进 401 的 WWW-Authenticate
+    Scopes:              []string{"mcp:tools"},                    // 缺任一 → 403
+})(mcp.HTTPHandler(srv)))
+```
+
+**工具内细粒度授权**:`mcp.TokenInfoFrom(req)` 取调用者身份与 scope。
+
+```go
+func(ctx context.Context, req *mcp.CallToolRequest, in OrderIn) (*mcp.CallToolResult, any, error) {
+    ti := mcp.TokenInfoFrom(req)
+    if ti == nil || !slices.Contains(ti.Scopes, "orders:write") {
+        return nil, nil, errors.New("forbidden")
+    }
+    // ti.UserID ...
+}
+```
+
+> 必须用 `mcp.RequireBearerToken`(或 SDK 的 `auth.RequireBearerToken`)。换成其它鉴权中间件
+> 虽然也能挡住请求,但 TokenInfo 不会进入 context:`TokenInfoFrom` 返回 nil,会话-用户绑定也失效。
+
+**Client:连受保护的 server**
+
+```go
+// 标准 OAuth:收到 401/403 时由 handler 走授权流程拿 token,传输层自动重试。
+h, _ := auth.NewAuthorizationCodeHandler(&auth.AuthorizationCodeHandlerConfig{ /* ... */ }) // 授权码 + PKCE
+// 机器对机器可用 extauth.NewClientCredentialsHandler(...)(均来自 go-sdk/auth)
+sess, _ := mcp.DialHTTP(ctx, "my-agent", "https://api.example.com/mcp", mcp.WithOAuthHandler(h))
+
+// 或自带 http.Client(超时、代理、mTLS、自定义 RoundTripper 塞固定 token 等)
+sess, _ = mcp.DialHTTP(ctx, "my-agent", endpoint, mcp.WithHTTPClient(hc))
+```
+
 ## 边界
 
-工具/资源的业务逻辑、鉴权(HTTP 端点外层套 auth 中间件 / OAuth)、具体 schema 都是 policy;
-本包只做"协议 + 注册 + 传输 + beauty 挂载"。单测用 SDK 的 InMemory 传输 + httptest 做端到端
-(注册/列举/调用 + struct→schema 反射),`-race` 通过。
+工具/资源的业务逻辑、token 如何校验、授权服务器、具体 schema 都是 policy;
+本包只做"协议 + 注册 + 传输 + 授权接线 + beauty 挂载"。单测用 SDK 的 InMemory 传输 + httptest 做端到端
+(注册/列举/调用 + struct→schema 反射 + 401/403/元数据/客户端 OAuth 重试/工具内取身份),`-race` 通过。

@@ -48,21 +48,25 @@ func ToolFrom(sess *mcp.ClientSession, t *mcp.Tool) agent.Tool {
 	return agent.Tool{
 		Def: llm.ToolDef{Name: name, Description: t.Description, Parameters: params},
 		Call: func(ctx context.Context, args json.RawMessage) (string, error) {
-			var arguments any
-			if len(args) > 0 {
-				arguments = args // json.RawMessage 原样序列化为 JSON,直接作为 MCP 入参
-			}
-			res, err := sess.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: arguments})
-			if err != nil {
-				return "", err
-			}
-			text := textOf(res)
-			if res.IsError {
-				return "", fmt.Errorf("mcp tool %q: %s", name, text)
-			}
-			return text, nil
+			return callTool(ctx, sess, name, args)
 		},
 	}
+}
+
+func callTool(ctx context.Context, sess *mcp.ClientSession, name string, args json.RawMessage) (string, error) {
+	var arguments any
+	if len(args) > 0 && string(args) != "null" {
+		arguments = args // json.RawMessage 原样序列化为 JSON,直接作为 MCP 入参
+	}
+	res, err := sess.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: arguments})
+	if err != nil {
+		return "", err
+	}
+	text := textOf(res)
+	if res.IsError {
+		return "", fmt.Errorf("mcp tool %q: %s", name, text)
+	}
+	return text, nil
 }
 
 // textOf 聚合结果里的文本内容块(忽略图片/音频等非文本块)。

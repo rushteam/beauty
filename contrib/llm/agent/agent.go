@@ -82,7 +82,8 @@ const (
 	EventToolStart  EventType = "tool_start"
 	EventToolResult EventType = "tool_result"
 	EventSteer      EventType = "steer"
-	EventPaused     EventType = "paused" // 等待 Continue;Requirements 非空
+	EventDiscard    EventType = "discard" // 本步已流出的 token 作废,随后整条重新生成;Err 为触发原因
+	EventPaused     EventType = "paused"  // 等待 Continue;Requirements 非空
 	EventFinal      EventType = "final"
 	EventError      EventType = "error"
 )
@@ -153,8 +154,12 @@ type Hooks struct {
 //
 //	mb := agent.NewMailbox(8)
 //	mb.Steer("请改成简短回答")          // 注入 user 消息(运行中中途插话)
-//	mb.Inject("用户 VIP 等级:钻石")     // 注入一次性 system 上下文
-//	mb.InjectPersistent("当前库存:低")   // 注入持久 system 上下文(每步都追加)
+//	mb.Inject("用户 VIP 等级:钻石")     // 注入一次性上下文
+//	mb.InjectPersistent("当前库存:低")   // 注入持久上下文(每步都带上)
+//
+// Inject/InjectPersistent 的内容以 <system-reminder> 包裹,放在**请求末尾**发送
+// (末条是 user 消息时并入该条,否则追加一条 user 消息),不改 System、不写入对话历史。
+// provider 的前缀缓存从请求头部匹配,放进 System 会让后面整段历史的缓存在内容变化时全部失效。
 type Mailbox struct {
 	ch   chan string // user 消息(原 Steer)
 	mu   sync.Mutex
@@ -183,7 +188,7 @@ func (mb *Mailbox) Steer(msg string) bool {
 	}
 }
 
-// Inject 注入一次性系统上下文(下次模型调用时追加到 system prompt,用后即弃)。
+// Inject 注入一次性上下文(仅随下一次模型调用发送,用后即弃)。
 func (mb *Mailbox) Inject(content string) {
 	if mb == nil || content == "" {
 		return
@@ -193,7 +198,7 @@ func (mb *Mailbox) Inject(content string) {
 	mb.once = append(mb.once, content)
 }
 
-// InjectPersistent 注入持久系统上下文(每次模型调用都追加到 system prompt)。
+// InjectPersistent 注入持久上下文(每次模型调用都发送,直到 ClearPersistent)。
 func (mb *Mailbox) InjectPersistent(content string) {
 	if mb == nil || content == "" {
 		return
@@ -253,6 +258,29 @@ func (mb *Mailbox) drainInject() string {
 		b = append(b, p...)
 	}
 	return string(b)
+}
+
+// appendReminder 返回把 text 放到请求末尾后的请求副本,不改动入参的 Messages。
+func appendReminder(req llm.Request, text string) llm.Request {
+	if text == "" {
+		return req
+	}
+	block := "<system-reminder>\n" + text + "\n</system-reminder>"
+	msgs := make([]llm.Message, len(req.Messages), len(req.Messages)+1)
+	copy(msgs, req.Messages)
+	if n := len(msgs); n > 0 && msgs[n-1].Role == llm.User && msgs[n-1].ToolCallID == "" {
+		last := cloneMessage(msgs[n-1])
+		if len(last.Parts) > 0 {
+			last.Parts = append(last.Parts, llm.Part{Type: llm.PartText, Text: block})
+		} else {
+			last.Content = joinSys(last.Content, block)
+		}
+		msgs[n-1] = last
+	} else {
+		msgs = append(msgs, llm.Message{Role: llm.User, Content: block, Source: llm.SourceMiddleware})
+	}
+	req.Messages = msgs
+	return req
 }
 
 // Info 是一个 Agent 的元信息。

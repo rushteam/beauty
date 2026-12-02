@@ -292,9 +292,7 @@ func (r *Runner) runLoop(ctx context.Context, runID string, req llm.Request, msg
 			msgs = append(msgs, llm.Message{Role: llm.User, Content: m, Source: llm.SourceUser})
 			r.emitEvent(ctx, runID, emit, Event{Type: EventSteer, Step: step, Result: m, RunID: runID})
 		}
-		if extra := r.Mailbox.drainInject(); extra != "" {
-			req.System = joinSys(req.System, extra)
-		}
+		reminder := r.Mailbox.drainInject()
 
 		req.Messages = msgs
 		if r.Hooks.BeforeModel != nil {
@@ -327,7 +325,7 @@ func (r *Runner) runLoop(ctx context.Context, runID string, req llm.Request, msg
 		if emit != nil || r.Hooks.OnChunk != nil {
 			modelEmit = func(e Event) { r.emitEvent(ctx, runID, emit, e) }
 		}
-		resp, err := r.callModelRecover(ctx, &req, step, modelEmit)
+		resp, err := r.callModelRecover(ctx, &req, reminder, step, modelEmit)
 		if err != nil {
 			out := outcomeError(runID, last, msgs, err)
 			r.afterTurn(ctx, &out)
@@ -445,7 +443,23 @@ func (r *Runner) callModel(ctx context.Context, req llm.Request, step int, emit 
 	if emit == nil && r.Hooks.OnChunk == nil {
 		return r.Client.Generate(ctx, req)
 	}
+	maxRegen := r.recovery().MaxRegenerations
+	for regen := 0; ; regen++ {
+		resp, partial, err := r.streamOnce(ctx, req, step, emit)
+		if err == nil {
+			return resp, nil
+		}
+		if !partial || regen >= maxRegen || ctx.Err() != nil || !llm.IsTransient(err) {
+			return nil, err
+		}
+		if emit != nil {
+			emit(Event{Type: EventDiscard, Step: step, Err: err})
+		}
+	}
+}
 
+// streamOnce 流式调用一次模型。partial 表示失败前是否已产出过内容。
+func (r *Runner) streamOnce(ctx context.Context, req llm.Request, step int, emit func(Event)) (resp *llm.Response, partial bool, err error) {
 	var content strings.Builder
 	var thinking strings.Builder
 	var toolCalls []llm.ToolCall
@@ -453,14 +467,17 @@ func (r *Runner) callModel(ctx context.Context, req llm.Request, step int, emit 
 
 	for c, err := range r.Client.Stream(ctx, req) {
 		if err != nil {
-			return nil, err
+			return nil, partial, err
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, partial, err
+		}
+		if c.Delta != "" || c.ThinkingDelta != "" || len(c.ToolCalls) > 0 {
+			partial = true
 		}
 		if r.Hooks.OnChunk != nil {
 			if err := r.Hooks.OnChunk(ctx, step, &c); err != nil {
-				return nil, err
+				return nil, partial, err
 			}
 		}
 		if c.Delta != "" {
@@ -484,17 +501,17 @@ func (r *Runner) callModel(ctx context.Context, req llm.Request, step int, emit 
 		}
 	}
 
-	resp := &llm.Response{
+	if content.Len() == 0 && len(toolCalls) == 0 && thinking.Len() == 0 {
+		resp, err := r.Client.Generate(ctx, req)
+		return resp, false, err
+	}
+	return &llm.Response{
 		Content:   content.String(),
 		ToolCalls: toolCalls,
 		Usage:     usage,
 		Model:     req.Model,
 		Thinking:  thinking.String(),
-	}
-	if content.Len() == 0 && len(toolCalls) == 0 && thinking.Len() == 0 {
-		return r.Client.Generate(ctx, req)
-	}
-	return resp, nil
+	}, partial, nil
 }
 
 func joinSys(base, extra string) string {

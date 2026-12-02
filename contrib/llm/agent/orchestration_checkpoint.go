@@ -200,6 +200,8 @@ func AgentEventToCheckpoint(e Event, frame checkpoint.Frame) checkpoint.Event {
 	case EventToken:
 		ev.Type = checkpoint.TypeTokenDelta
 		ev.Delta = e.Result
+	case EventDiscard:
+		ev.Type = checkpoint.TypeTokenDiscard
 	case EventSteer:
 		ev.Type = checkpoint.TypeSteerMessage
 		ev.Message = &llm.Message{Role: llm.User, Content: e.Result}

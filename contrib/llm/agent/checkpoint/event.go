@@ -24,6 +24,7 @@ const (
 	TypeRunStep        Type = "run.step"
 	TypeModelResponse  Type = "model.response"
 	TypeTokenDelta     Type = "token.delta"
+	TypeTokenDiscard   Type = "token.discard" // 本步已推送的 token.delta 作废,客户端应清空后等待重新生成
 	TypeToolStart      Type = "tool.start"
 	TypeToolResult     Type = "tool.result"
 	TypeSteerMessage   Type = "steer.message"

@@ -67,7 +67,7 @@ Agent 运行时  llm/agent（循环、编排、技能、会话、审批）
 | `gemini` | Generative Language API；API Key 或 OAuth（Vertex） |
 | `bedrock` | SigV4；按模型 id 前缀选 Claude / Titan / Llama / Mistral |
 
-装饰器叠在任意 `Client` 上，agent 循环里的每一次模型调用都会经过它们：`Fallback`、`Retry`（流已经开始产出则不再重试）、`Metered`、`Budget`、输入/输出 `Guard`、`Cache`。
+装饰器叠在任意 `Client` 上，agent 循环里的每一次模型调用都会经过它们：`Fallback`、`Retry`（流已经开始产出则不再重试）、`StallTimeout`（流式空闲超时）、`Metered`、`Budget`、输入/输出 `Guard`、`Cache`。
 
 `llm/prompt` 把人设、技能目录、规划指令、RAG、护栏声明成 Slot，按位置和优先级在每次模型调用前组装进 `Request`。
 
@@ -77,15 +77,16 @@ Agent 运行时  llm/agent（循环、编排、技能、会话、审批）
 
 最小契约是同一个 `Agent` 接口：`Run` / `Continue` 返回事件流，`Info` 暴露名字和工具。`Runner`、`Chain`、`Team`、`Parallel`、`GroupChat`、`BestOfN`、`VerifyLoop` 都实现它，可以互相嵌套。
 
-`Runner` 做工具循环，直到终态文本、步数上限（默认 8），或审批暂停。同轮多个 tool call 默认并行。未知工具或工具报错把错误文本喂回模型；连续全失败默认 3 轮熔断。事件有 token、step、tool_start / tool_result、steer、paused、final、error，并带 `AgentName` 和触发来源。
+`Runner` 做工具循环，直到终态文本、步数上限（默认 8），或审批暂停。同轮多个 tool call 默认并行。未知工具或工具报错把错误文本喂回模型；连续全失败默认 3 轮熔断。事件有 token、discard、step、tool_start / tool_result、steer、paused、final、error，并带 `AgentName` 和触发来源。
 
 循环内的机制：
 
 - **审批**。工具权限是 Allow / Ask / Deny。Ask 时整轮工具原子暂停，调用方 `Continue` 带决议续跑。`SyncHITL` 可在进程内阻塞等人。另有 standing approval 和 `ToolPolicy`（与工具自身权限取更严的一侧，Deny 的工具不会广告给模型）。
 - **Hooks**。整轮、单步模型、流式 chunk、工具前后都能改写请求、参数和结果。
-- **Mailbox**。运行中可插入用户插话，或一次性 / 持久的 system 上下文。
+- **Mailbox**。运行中可插入用户插话，或一次性 / 持久的上下文。上下文放在请求末尾而不是 System，避免让 provider 的前缀缓存失效。
+- **持久信箱**。`inbox` 是 agent 之间的异步消息：先落 `Store` 再投递，接收方一轮成功结束才记回执（at-least-once）。投递分 steer（运行中插入）、queued（空闲时单独唤起一轮）、next_turn（不唤起）。模型只看有界摘要，按需 `message_read` 读全文、`message_complete` 完成；消息带修订号，过期的完成或延后会被拒绝。`Worker` 负责空闲唤起，没有进展时退避。
 - **历史与上下文分离**。`HistoryProvider` 负责会话加载和落盘；`ContextProvider` 负责 RAG、Skills、`AGENTS.md`。消息带来源标记，避免历史被重复写入。
-- **压缩与恢复**。工具参数 JSON 可修复。上下文压缩有滑动窗口、截断、工具结果压缩，以及需要再调模型的摘要。发给模型前会补上没有结果的工具调用。`Recovery` 处理上下文超长和输出 token 超限。
+- **压缩与恢复**。工具参数 JSON 可修复。上下文压缩有滑动窗口、截断、工具结果压缩，以及需要再调模型的摘要。发给模型前会补上没有结果的工具调用。`Recovery` 处理上下文超长和输出 token 超限；可选在流式中途遇到临时错误时发 `EventDiscard` 作废已推送的 token 并整条重来。超大工具输出可用 `artifact.Offloader` 转存，模型只拿预览和引用，再按需分段读取或检索原文。
 - **工具范围**。`ToolScope` 按步过滤可见工具。子 agent 可以用 `AgentAsTool` 包成父 agent 的一个工具，子 agent 暂停会冒泡到父级。
 - **检查点**。暂停快照进 `RunStore`（默认进程内）。`Registry` 按 request id 跟踪运行中的调用，用于取消和查状态。
 
@@ -112,14 +113,14 @@ Agent 运行时  llm/agent（循环、编排、技能、会话、审批）
 - **Skills**。按 `SKILL.md` 规范，系统提示只放名录，模型按需拉全文、读引用、跑脚本。脚本默认关闭；打开后是本地进程，路径有穿越防护。`wasmagent` 可以把执行器换成 wasm 沙箱，或把 wasm 模块直接当成 `agent.Tool`。
 - **AGENTS.md**。从工作目录向上收集，按「仓库根 → 当前目录」拼进系统提示。
 - **Todo**。`harness/todo` 提供待办工具，作为 `ContextProvider` 注入。
-- **Shell**。`shelltool` 带允许/拒绝列表和输出截断；默认权限是 Ask。
+- **Shell**。`shelltool` 带允许/拒绝列表和输出截断；默认权限是 Ask。命令先按 `&&`、`|`、`;` 等拆成子命令，每个子命令都命中允许列表才放行；含命令替换、子 shell 或写文件重定向的命令不会被允许列表放行。`DefaultDeny` 可切成纯白名单。耗时命令可用 `shelltool.Jobs` 后台运行：`shell_start` 立即返回任务号，再用 poll / tail / wait / kill / list 跟进；每个任务只留最近 1 MiB 输出，最多 8 个并发，kill 和 `Close` 会结束整个进程组。
 
 ## 协议与服务化
 
 | 模块 | 数据从哪进、到哪出 |
 |---|---|
 | `llmservice` | HTTP / MQ 任务 → `Agent.Run`；SSE 把事件流推出。停机时取消进行中的 Run 并刷检查点。审批续跑按 `run_id` 加锁。 |
-| `mcp` / `mcpagent` | 本服务把能力暴露成 MCP 工具；客户端把远程工具桥成 `agent.Tool`，结果文本喂回模型。 |
+| `mcp` / `mcpagent` | 本服务把能力暴露成 MCP 工具；客户端把远程工具桥成 `agent.Tool`，结果文本喂回模型。工具多时用 `Catalog` 只给模型 `mcp_search` / `mcp_describe` / `mcp_call` 三个元工具，按需发现。 |
 | `a2a` | 本地 `StreamAgent` 暴露成 A2A HTTP；远程 A2A agent 包装回 `agent.Agent`，继续参与 Chain / Team。token、工具结果、HITL 暂停有协议映射。 |
 | `agui` | POST `RunAgentInput`，响应为 SSE（`TEXT_MESSAGE_*` / `TOOL_CALL_*` 等）。同一 thread 的 `state` 第一次发快照，之后只发 JSON Patch 差量。协议没有 Continue，审批续跑用追加用户消息模拟。 |
 

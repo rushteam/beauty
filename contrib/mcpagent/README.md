@@ -42,6 +42,29 @@ fmt.Println(resp.Content)
 - 入参 schema 取自 MCP 工具的 `InputSchema`;调用转发到 `sess.CallTool`,聚合文本内容块为结果。
   MCP 报错(`IsError`/传输错误)转成 Go error —— 交给 `Runner` 会作为错误文本喂回,让模型自愈。
 
+## 按需发现(`Catalog`)
+
+接了多个 MCP server、工具很多时,把每个工具都塞进请求会撑大上下文,而且 server 增减工具会改变工具定义、
+让 provider 的前缀缓存失效。`Catalog` 只给模型三个固定的元工具:
+
+| 工具 | 作用 |
+|---|---|
+| `mcp_search` | 按关键词搜工具名和描述(名称命中优先),可限定 server;空查询列出全部 |
+| `mcp_describe` | 返回某个工具的完整描述与入参 JSON Schema |
+| `mcp_call` | 调用工具,`arguments` 按 schema 传 |
+
+```go
+cat := mcpagent.NewCatalog()
+cat.Add("github", ghSess)
+cat.Add("jira", jiraSess)
+r := &agent.Runner{Client: cli, Tools: cat.Tools()}
+```
+
+各 server 的工具列表首次使用时拉取并缓存;收到 MCP 的 `tools/list_changed` 通知时调
+`cat.Invalidate("github")`(空串清全部)。某个 server 拉取失败只会出现在搜索结果的 `errors` 里,
+不影响其它 server。`mcp_call` 能调目录里任意工具,需要审批时设置返回工具的 `Permission`,
+或用 `agent.ToolPolicy` 按参数匹配。工具少时直接用 `Tools` 更省一轮调用。
+
 ## 边界
 
 选连哪个 server、鉴权、给模型哪些工具、要不要人工审批都是 policy。本包只做

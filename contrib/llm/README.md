@@ -78,6 +78,9 @@ cli := llm.Metered(
 
 - **`Fallback(clients...)`**:按序尝试,前者出错切下一个(跨 provider/模型高可用)。
 - **`Retry(c, n, delay)`**:指数退避 + 随机 Jitter 重试(delay × 2^i × [0.5,1.5)),防雷群;流式已开始产出不重试。
+- **`StallTimeout(c, idle)`**:流式空闲超时,连续 `idle` 收不到 chunk 就取消请求并返回 `ErrStreamStalled`
+  (只计等待上游的时间)。首个 chunk 前卡住由外层 `Retry` 重试;已产出部分内容后卡住,交给 agent 的
+  `Recovery.MaxRegenerations` 丢弃重来。`IsTransient(err)` 判断错误是否值得重试(卡住、限流、5xx、连接中断)。
 - **`Metered(c, hook)`**:生成完成后回调用量与耗时——接哪(OTel/日志/账单)由你定,故本包不绑 OTel。
 - **`Budget(c, maxTokens)`**:累计 token 预算;超限立即返回 `ErrBudgetExceeded`。`.Used()` / `.Remaining()` / `.Reset()` 观察与重置。
 - **`Guard(c, checks...)`**:调下游前跑**输入**护栏,任一命中即拦截返回 `*GuardError`(见下)。
@@ -399,14 +402,53 @@ review, _ := out.Unmarshal(resp) // review 是 Review 类型
   内置策略:`SlidingWindow`(滑动窗口)、`Truncation`(截断)、`ToolResults`(压缩工具结果)、
   `Summarization`(摘要,需调模型)。
 - **`MergeConsecutive` / `MergeMessagesHook`**:合并相邻同角色消息,用于要求角色严格交替的 provider。
+- **`Recovery.MaxRegenerations`**:流式已产出部分内容后遇到临时错误(`llm.IsTransient`)时,先发
+  `EventDiscard`(检查点里是 `token.discard`)作废本步已推送的 token,再整条重新生成。默认 0(不重来);
+  打开前确认前端收到 `EventDiscard` 会清空本步文本,否则会显示重复内容。
 
 ```go
 r := &agent.Runner{
-    Client:         cli,
+    Client:         llm.Retry(llm.StallTimeout(cli, 2*time.Minute), 3, 200*time.Millisecond),
     Tools:          tools,
     RepairToolArgs: true,
     Compaction:     compaction.NewSlidingWindow(6000, 4),
+    Recovery:       &agent.Recovery{MaxRegenerations: 2},
     Hooks:          agent.Hooks{BeforeModel: agent.MergeMessagesHook("")},
+}
+```
+
+### 大输出转存(`llm/agent/artifact`)
+
+工具输出超过阈值(默认 16 KiB)时,原文存进 `artifact.Store`,模型只拿到头尾预览和一个 `art_…` 引用;
+需要细节时用 `read_artifact` 按字节区间分段读(单次默认最多 8 KiB,按 UTF-8 边界对齐)、
+`search_artifact` 字面检索(返回偏移、行号、上下文片段)。和 `compaction.ToolResults` 的截断不同,原文不丢。
+
+```go
+import "github.com/rushteam/beauty/contrib/llm/agent/artifact"
+
+off := &artifact.Offloader{} // 默认进程内 MemoryStore(64 MiB,超出按写入顺序淘汰)
+r := &agent.Runner{Client: cli, Tools: append(off.Wrap(tools...), off.Tools()...)}
+```
+
+`Wrap` 包不到的工具(如 `ContextProvider` 注入的)可在 `Hooks.AfterTool` 里调 `off.Offload`。
+`Store` 只有 `Put(ctx, id, data)` / `Get(ctx, id)` 两个方法,接 beauty 核心的 `pkg/store/blob` 几行即可:
+
+```go
+type blobStore struct{ b blob.Bucket }
+
+func (s blobStore) Put(ctx context.Context, id string, data []byte) error {
+    return s.b.Put(ctx, "artifacts/"+id, bytes.NewReader(data), nil)
+}
+func (s blobStore) Get(ctx context.Context, id string) ([]byte, error) {
+    rc, _, err := s.b.Get(ctx, "artifacts/"+id)
+    if errors.Is(err, blob.ErrNotFound) {
+        return nil, artifact.ErrNotFound
+    }
+    if err != nil {
+        return nil, err
+    }
+    defer rc.Close()
+    return io.ReadAll(rc)
 }
 ```
 
@@ -480,8 +522,66 @@ r := &agent.Runner{
     },
 }
 mailbox.Steer("先别删文件,只列出来") // 下一轮 Generate 前注入为 user 消息
+mailbox.Inject("用户刚切换到只读模式")  // 只随下一次模型调用发送
+mailbox.InjectPersistent("当前分支:main") // 每次调用都发送,直到 ClearPersistent
 for ev, err := range r.Run(ctx, req) { /* EventSteer 可见插话 */ }
 ```
+
+`Inject` / `InjectPersistent` 的内容用 `<system-reminder>` 包裹放在**请求末尾**(末条是 user 消息时并入,
+否则追加一条 user 消息),不改 `System`,也不写入对话历史。provider 的前缀缓存从请求头部匹配,
+动态内容放在末尾只多花它自己的 token,不会让前面的历史缓存失效。
+
+### 后台 shell 任务(`shelltool.Jobs`)
+
+构建、测试、开发服务器这类耗时命令不必阻塞一步工具调用:`shell_start` 立即返回 `job_id`,
+之后用 `shell_poll`(增量读新输出)、`shell_tail`(看最近 N 字节)、`shell_wait`(单次最多等 `MaxWait`,默认 25s,超时也返回当前状态)、
+`shell_kill`、`shell_list` 跟进。命令同样过 `Policy` 预检,`shell_start` 沿用 `Config.Permission`(默认 Ask),其余工具只读或只影响自己启动的任务。
+
+```go
+jobs := shelltool.NewJobs(shelltool.JobsConfig{
+    Config:     shelltool.Config{WorkDir: repo, Policy: policy},
+    MaxRuntime: 30 * time.Minute, // 0 表示不限
+})
+defer jobs.Close() // 杀掉仍在运行的任务并等待退出
+r := &agent.Runner{Client: cli, Tools: jobs.Tools()}
+```
+
+每个任务只保留最近 `BufferBytes`(默认 1 MiB)输出,被挤掉的字节数在 `dropped_bytes` 里;单次读取上限是 `MaxOutput`。
+同时运行最多 `MaxJobs`(默认 8)个,已结束的任务保留最近 `KeepFinished`(默认 32)个。
+Unix 上每个任务是独立进程组,kill/超时/`Close` 会连同它派生的子进程一起结束。
+
+### 持久信箱(`llm/agent/inbox`)
+
+agent 之间的异步消息:先写进 `inbox.Store` 再投递,只有接收方**一轮成功结束(Done)**后才记为已送达,
+暂停或出错的轮次不记回执,消息会再次出现(at-least-once)。模型每轮看到的是有界摘要(发件人、主题、大小、正文摘录),
+用工具 `message_read` 读全文、`message_complete` 标记完成、`message_defer` 延后、`message_send` / `message_list` 发信和查看。
+
+| 投递类别 | 接收方运行中 | 接收方空闲 |
+|---|---|---|
+| `steer` | 下一次模型调用前追加摘要 | `Worker` 唤起一轮 |
+| `queued`(默认) | 不打断 | `Worker` 单独唤起一轮 |
+| `next_turn` | 不打断 | 不唤起,等下次因别的原因运行 |
+
+```go
+import "github.com/rushteam/beauty/contrib/llm/agent/inbox"
+
+store := inbox.NewMemoryStore() // 进程内;跨进程/重启需实现 inbox.Store
+p := &inbox.Provider{Box: &inbox.Box{Store: store, Owner: "reviewer"}}
+r := &agent.Runner{
+    Client:      cli,
+    Middlewares: []agent.AgentMiddleware{p.Middleware()}, // 每轮摘要 + 注入 message_* 工具 + 回执
+    Hooks:       agent.Hooks{BeforeModel: p.BeforeModel},  // 运行中的 steer
+}
+w := &inbox.Worker{Provider: p, Agent: r, Request: llm.Request{Model: "gpt-4o"}}
+app := beauty.New(beauty.WithService(w)) // Worker 满足 beauty.Service
+```
+
+消息状态 `pending → delivered → done`。每条消息有 `Revision`:发件人用同一 `Key` 替换未送达的消息、
+或接收方 `Defer` 时加 1,`Complete`/`Defer` 必须带当前修订,过期操作返回 `ErrStale`;`Complete` 多条时原子生效。
+`Box` 默认限制:正文 16 KiB、发给同一接收方的未完成消息 20 条、10 秒内最多发 30 条(进程内计数)、不能发给自己;
+`Authorize` 可做收发方授权。`Worker` 发现唤起它的消息一条都没推进(运行失败或模型没处理)时指数退避,上限 `MaxBackoff`。
+`Store` 只需 `Insert/Get/List/Apply`,其中 `Apply` 是按 `Version` 的原子批量条件写;实现可选的 `Notifier` 后 Worker 不必轮询。
+`Continue` 恢复的运行不经过中间件,暂停前展示过的消息会在之后的轮次再出现一次。
 
 ## Agent Skills(`llm/agent/skills`)
 

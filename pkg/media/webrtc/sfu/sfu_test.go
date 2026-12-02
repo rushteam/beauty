@@ -77,6 +77,30 @@ func (c *clientPeer) flush() {
 	}
 }
 
+// serialize 起一个按序处理消息的 goroutine,返回投递函数;测试结束时停止。
+func serialize(t *testing.T, handle func(sfu.Message)) func(sfu.Message) {
+	t.Helper()
+	ch := make(chan sfu.Message, 256)
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case m := <-ch:
+				handle(m)
+			}
+		}
+	}()
+	return func(m sfu.Message) {
+		select {
+		case ch <- m:
+		case <-done:
+		}
+	}
+}
+
 // addClient 建一个客户端 PC,加入 room,推一路 Opus 音轨并持续写 RTP。
 func addClient(t *testing.T, room *sfu.Room, api *pion.API, id string, stop <-chan struct{}) *clientPeer {
 	t.Helper()
@@ -96,16 +120,19 @@ func addClient(t *testing.T, room *sfu.Room, api *pion.API, id string, stop <-ch
 		}
 	})
 
-	// 服务端 → 客户端。
+	// 服务端 → 客户端:信令按到达顺序串行处理(与真实信令通道一致),
+	// 同一个 PeerConnection 上不能并发 SetRemoteDescription。
+	toClient := serialize(t, c.handle)
 	send := func(m sfu.Message) error {
-		go c.handle(m)
+		toClient(m)
 		return nil
 	}
 	p, err := room.Join(id, send)
 	if err != nil {
 		t.Fatalf("join %s: %v", id, err)
 	}
-	c.toServer = func(m sfu.Message) { go func() { _ = p.HandleSignal(m) }() }
+	// 客户端 → 服务端,同样串行。
+	c.toServer = serialize(t, func(m sfu.Message) { _ = p.HandleSignal(m) })
 
 	// 客户端 → 服务端 trickle 候选。
 	pc.OnICECandidate(func(cand *pion.ICECandidate) {

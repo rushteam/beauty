@@ -10,6 +10,24 @@ import (
 
 var errTest = errors.New("test error")
 
+// waitTransitions 轮询直到回调投递到 n 条。回调异步执行,不能用固定 sleep 等待。
+func waitTransitions(t *testing.T, mu *sync.Mutex, got *[]string, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		l := len(*got)
+		mu.Unlock()
+		if l >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("callbacks = %d, want %d", l, n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestBreaker_ClosedToOpen(t *testing.T) {
 	var mu sync.Mutex
 	var transitions []string
@@ -37,7 +55,7 @@ func TestBreaker_ClosedToOpen(t *testing.T) {
 	if b.State() != StateOpen {
 		t.Fatalf("state = %v, want open", b.State())
 	}
-	time.Sleep(5 * time.Millisecond) // let async callback fire
+	waitTransitions(t, &mu, &transitions, 1)
 	mu.Lock()
 	defer mu.Unlock()
 	if len(transitions) != 1 || transitions[0] != "closed->open" {
@@ -93,10 +111,10 @@ func TestBreaker_HalfOpenToClosedOnSuccess(t *testing.T) {
 		t.Fatalf("state = %v, want closed", b.State())
 	}
 
-	time.Sleep(5 * time.Millisecond)
+	expected := []string{"closed->open", "open->half-open", "half-open->closed"}
+	waitTransitions(t, &mu, &transitions, len(expected))
 	mu.Lock()
 	defer mu.Unlock()
-	expected := []string{"closed->open", "open->half-open", "half-open->closed"}
 	if len(transitions) != len(expected) {
 		t.Fatalf("transitions = %v, want %v", transitions, expected)
 	}

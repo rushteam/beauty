@@ -141,6 +141,7 @@ type Runtime struct {
 	log    *slog.Logger
 	cache  diskCache
 	flight syncx.Group[string]
+	bg     sync.WaitGroup // Start 启动的后台工作(commit/watch/编译/防抖回调),Start 返回前全部结束
 	sem    chan struct{}
 	typed  *llm.TypedOutput[behaviorOut]
 	gen    *genFS
@@ -262,14 +263,20 @@ func New(opts ...Option) (*Runtime, error) {
 func (rt *Runtime) EventBus() *eventbus.Bus[any] { return rt.bus }
 
 // Start 编译当前 spec,启动线上 VM,并在 dev/offline 模式下监听文件。ctx 结束时返回。
+//
+// Start 返回前会停止并等待所有后台工作,之后才会释放 stateDir 等资源,
+// 因此调用方可以在 Start 返回后安全删除状态目录。
 func (rt *Runtime) Start(ctx context.Context) error {
 	if err := rt.boot(ctx); err != nil {
 		return err
 	}
-	go rt.commitLoop(ctx)
+	ctx, cancel := context.WithCancel(ctx)
+	defer rt.bg.Wait()
+	defer cancel()
+	rt.spawn(func() { rt.commitLoop(ctx) })
 	if rt.cfg.mode != ModeBuild {
-		go rt.watch(ctx)
-		go rt.compilePending(ctx)
+		rt.spawn(func() { rt.watch(ctx) })
+		rt.spawn(func() { rt.compilePending(ctx) })
 	}
 	vm := rt.live.Load()
 	if vm == nil {
@@ -277,6 +284,15 @@ func (rt *Runtime) Start(ctx context.Context) error {
 		return nil
 	}
 	return vm.Start(ctx)
+}
+
+// spawn 启动一个受 bg 管理的后台 goroutine。
+func (rt *Runtime) spawn(fn func()) {
+	rt.bg.Add(1)
+	go func() {
+		defer rt.bg.Done()
+		fn()
+	}()
 }
 
 func (rt *Runtime) String() string { return "mdrt" }
@@ -817,13 +833,20 @@ func (rt *Runtime) watch(ctx context.Context) {
 		rt.log.Error("mdrt: 监听目录失败", slog.Any("err", err))
 		return
 	}
+	// 每个待触发的定时器占用 rt.bg 的一个计数:定时器被取消时归还,触发后由回调归还。
+	// 这样 Start 等待时能覆盖到还没跑完的 fire。
 	timers := map[string]*time.Timer{}
 	var mu sync.Mutex
+	cancelTimer := func(t *time.Timer) {
+		if t.Stop() {
+			rt.bg.Done()
+		}
+	}
 	stop := func() {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, t := range timers {
-			t.Stop()
+			cancelTimer(t)
 		}
 	}
 	defer stop()
@@ -876,9 +899,14 @@ func (rt *Runtime) watch(ctx context.Context) {
 			}
 			mu.Lock()
 			if t := timers[base]; t != nil {
-				t.Stop()
+				cancelTimer(t)
 			}
-			timers[base] = time.AfterFunc(rt.cfg.debounce, func() { fire(base) })
+			// watch 本身仍持有计数,此处 Add 不会与 Wait 竞争。
+			rt.bg.Add(1)
+			timers[base] = time.AfterFunc(rt.cfg.debounce, func() {
+				defer rt.bg.Done()
+				fire(base)
+			})
 			mu.Unlock()
 		}
 	}

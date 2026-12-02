@@ -119,7 +119,14 @@ type Breaker struct {
 	halfSucc     int
 	halfFail     int
 	halfInflight int // 正在执行中的半开探针数
+
+	// 状态回调队列:转换时在锁内入队,由按需启动的单个 goroutine 按序投递,
+	// 保证回调顺序与状态转换顺序一致,且不阻塞熔断器主路径。
+	pending   []transitionEvent
+	notifying bool
 }
+
+type transitionEvent struct{ from, to State }
 
 // New 创建熔断器。
 func New(opts ...Option) *Breaker {
@@ -260,6 +267,7 @@ func (b *Breaker) recordHalfOpen(err error, epoch uint64) {
 	}
 }
 
+// transition 必须在持有 b.mu 时调用。
 func (b *Breaker) transition(to State) {
 	from := b.state
 	if from == to {
@@ -268,12 +276,35 @@ func (b *Breaker) transition(to State) {
 	b.state = to
 	b.epoch++
 	if b.cfg.onChange != nil {
-		fn := b.cfg.onChange
-		go func() {
-			defer func() { recover() }()
-			fn(from, to)
-		}()
+		b.pending = append(b.pending, transitionEvent{from, to})
+		if !b.notifying {
+			b.notifying = true
+			go b.notify()
+		}
 	}
+}
+
+// notify 按入队顺序投递回调,队列空时退出。
+func (b *Breaker) notify() {
+	for {
+		b.mu.Lock()
+		if len(b.pending) == 0 {
+			b.notifying = false
+			b.mu.Unlock()
+			return
+		}
+		ev := b.pending[0]
+		b.pending = b.pending[1:]
+		fn := b.cfg.onChange
+		b.mu.Unlock()
+		callSafely(fn, ev)
+	}
+}
+
+// callSafely 调用回调并吞掉 panic,避免单个回调打断后续投递。
+func callSafely(fn func(from, to State), ev transitionEvent) {
+	defer func() { _ = recover() }()
+	fn(ev.from, ev.to)
 }
 
 func (b *Breaker) resetWindow() {

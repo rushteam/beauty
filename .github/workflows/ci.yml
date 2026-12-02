@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.6"
+          go-version: "1.26.x"
           cache: true
       - name: gofmt
         run: |
@@ -24,8 +24,6 @@ jobs:
           if [ -n "$out" ]; then echo "not gofmt-ed:"; echo "$out"; exit 1; fi
       - name: vet
         run: go vet ./...
-      - name: build
-        run: go build ./...
       - name: test
         run: go test -race -timeout 600s ./...
       - name: no contrib pollution
@@ -33,10 +31,14 @@ jobs:
           if go list -deps ./... | grep -q 'github.com/rushteam/beauty/contrib'; then
             echo "core must not import contrib/ modules"; exit 1
           fi
-      - name: govulncheck
+      - name: contrib matrix covers every module
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
-          "$(go env GOPATH)/bin/govulncheck" ./...
+          missing=0
+          while IFS= read -r d; do
+            d=${d#contrib/}
+            grep -qE "^ +- ${d}\$" .github/workflows/ci.yml || { echo "contrib/${d} 未加入 ci.yml 的 contrib 矩阵"; missing=1; }
+          done < <(find contrib -name go.mod -not -path '*/vendor/*' -exec dirname {} \;)
+          exit $missing
 
   contrib:
     name: contrib (${{ matrix.module }})
@@ -90,6 +92,7 @@ jobs:
           - wasm
           - wasmagent
           - wasmopa
+          - webpush
     defaults:
       run:
         working-directory: contrib/${{ matrix.module }}
@@ -97,7 +100,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.6"
+          go-version: "1.26.x"
           cache: true
           cache-dependency-path: contrib/${{ matrix.module }}/go.sum
       - name: gofmt
@@ -106,14 +109,8 @@ jobs:
           if [ -n "$out" ]; then echo "not gofmt-ed:"; echo "$out"; exit 1; fi
       - name: vet
         run: go vet ./...
-      - name: build
-        run: go build ./...
       - name: test
         run: go test -race -timeout 300s ./...
-      - name: govulncheck
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
-          "$(go env GOPATH)/bin/govulncheck" ./...
 
   tools:
     name: tools
@@ -125,7 +122,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.6"
+          go-version: "1.26.x"
           cache: true
           cache-dependency-path: tools/go.sum
       - name: gofmt

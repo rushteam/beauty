@@ -51,6 +51,8 @@ sub := kafka.NewSubscriber([]string{"localhost:9092"}) // pub/sub 实现 pkg/mes
 	{Name: "llmsession", Summary: "agent 会话存储(SQLite/Redis)"},
 	{Name: "mcp", Summary: "Model Context Protocol server/client"},
 	{Name: "mcpagent", Summary: "MCP 远程工具 → llm/agent.Tool"},
+	{Name: "mcpauth", Summary: "用核心 auth 的 Authenticator/Authorizer 保护 MCP 端点"},
+	{Name: "mdrt", Summary: "Markdown 即代码:spec 下降成 jsvm 脚本并热切换"},
 	{Name: "memoryvector", Summary: "Embedder + vector → agent 语义长期记忆"},
 	{Name: "modbus", Summary: "Modbus 采集器 + MQ 桥接"},
 	{Name: "mqtt", Summary: "mq.Publisher/Subscriber 的 MQTT 实现"},

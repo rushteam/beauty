@@ -59,7 +59,7 @@ The whole framework is `beauty.go` + a small set of interfaces. Read `beauty.go`
 - `pkg/idgen/` — distributed unique IDs: `Generator` (Snowflake, 64-bit, clock-based) + `SegmentID` (leaf-segment, double-buffered; DB backend in `contrib/gorm`).
 - `pkg/resilience/` — fault tolerance & flow control (`backoff`, `circuitbreaker`, `ratelimit`, `hedge`, `timeout`, `throttle`, `cooldown`, `counter`, `bulkhead`).
 - `pkg/store/` — storage & shared state (`kvstore`, `cache`, `dlock`, `ephemeral`, `idempotency`, `tally`, `shard`, `loadbalance`, `blob` object storage: Local/Memory, S3 in `contrib/s3blob`).
-- `pkg/security/` — random strings, hashes/HMAC, constant-time compare, AES-GCM, bcrypt, generic HS256 JWT (session-token lifecycle stays in `pkg/api/token`).
+- `pkg/security/` — random strings, hashes/HMAC, constant-time compare, AES-GCM, bcrypt, generic HS256 JWT (session-token lifecycle stays in `pkg/api/token`); `mtls` = hot-reloading cert source + SPIFFE identity + `Authorizer`, wired into gRPC via `grpcserver.WithMTLS` / `grpcclient.WithMTLS` (registry metadata `tls_identity` can only tighten verification).
 - `pkg/messaging/` — messaging & events (`mq`, `eventbus`, `stream`, `webhook`).
 - `pkg/transport/` — realtime transport (`ws`, `sse`, `quic`, `p2p`, `presence`, `router`, `resume`).
 - `pkg/api/` — HTTP/API/security/observability (`handler`, `errors`, `authz`, `token`, `metadata`, `featureflag`, `afterwork`, `callbacks`, …).

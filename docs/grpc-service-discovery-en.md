@@ -145,6 +145,37 @@ Each service includes the following metadata:
 - `priority`: Service priority, e.g. `"0"`
 - User-defined metadata (set via WithMetadata)
 
+## Mutual TLS (mTLS) Aligned with Service Discovery
+
+mTLS inherently requires each side to have its own certificate + private key and a CA to verify the peer; private keys can never travel through a registry. Beauty configures one certificate source (`mtls.Source`) per process, shared by server and client, and uses the registry only to advertise *which identity an instance has*, which tightens verification.
+
+```go
+import "github.com/rushteam/beauty/pkg/security/mtls"
+
+// Hot-reloads when files change (works with Kubernetes Secret mounts); no restart needed
+src, err := mtls.NewFileSource("/etc/tls/tls.crt", "/etc/tls/tls.key", "/etc/tls/ca.crt")
+authz := mtls.AuthorizeMemberOf("prod.example.com") // trust only SPIFFE IDs in this trust domain
+
+// Server: requires and verifies client certificates; automatically advertises
+//   tls_mode=mtls and tls_identity=<SPIFFE ID in the certificate> in registry metadata
+grpcServer := grpcserver.New(":9000", handler,
+    grpcserver.WithMTLS(src, authz),
+    grpcserver.WithAutoServiceDiscovery(registries),
+)
+
+// Client: same src; if the instance advertises tls_identity, the server certificate must match it
+conn, err := grpcclient.Dial("etcd://127.0.0.1:2379/helloworld.Greeter",
+    grpcclient.WithMTLS(src, authz))
+```
+
+Key points:
+
+- **Identity, not hostname.** The registry returns IPs and the dial authority is the service name, neither of which is a good certificate name. Verification is "CA chain + `Authorizer`", ideally on a SPIFFE ID in the URI SAN (`spiffe://<trust-domain>/<path>`). Built-ins: `AuthorizeID`, `AuthorizeMemberOf`, `AuthorizeDNS` (for legacy DNS-SAN certificates), `AuthorizeAll`; any custom function works too.
+- **The registry can only tighten, never widen.** The local `authz` always applies; an advertised identity only adds a stricter match, and a malformed one rejects the connection. The registry cannot make the client accept an identity outside `authz`, nor downgrade to plaintext.
+- **Per-method authorization.** `grpcserver.WithPeerAuthorizer(fn)` checks the peer certificate per method and returns a detail-free `PermissionDenied`; handlers can read the caller via `grpcserver.PeerID(ctx)`. Note that `fn` also sees health-check methods.
+- **Testing.** `pkg/security/mtls/mtlstest` provides an in-memory CA that issues SPIFFE certificates in one line.
+- **Limitations.** The Kubernetes registry reads metadata from Service resources and does not advertise `tls_identity`, so only the local `authz` applies there. When a service mesh (Istio/Linkerd sidecar) already handles mTLS, keep the application on plaintext.
+
 ## Implementation Details
 
 1. **Service discovery**: Uses gRPC's built-in `GetServiceInfo()` method to retrieve registered service information

@@ -184,6 +184,45 @@ spec:
             name: default
 ```
 
+## 双向 TLS（mTLS）与服务发现对齐
+
+mTLS 天然需要两端各有"本端证书 + 私钥"和"校验对端用的 CA"，私钥不能经注册中心下发。
+框架的做法是：每个进程只配置一次证书来源（`mtls.Source`），服务端和客户端共用；
+注册中心只传递"这个实例的身份是什么"，用于收紧校验。
+
+```go
+import "github.com/rushteam/beauty/pkg/security/mtls"
+
+// 证书文件变化时自动热加载（兼容 Kubernetes Secret 挂载），无需重启
+src, err := mtls.NewFileSource("/etc/tls/tls.crt", "/etc/tls/tls.key", "/etc/tls/ca.crt")
+authz := mtls.AuthorizeMemberOf("prod.example.com") // 只信任本信任域的 SPIFFE ID
+
+// 服务端：要求并校验客户端证书；自动在注册 metadata 中写入
+//   tls_mode=mtls、tls_identity=<证书中的 SPIFFE ID>
+grpcServer := grpcserver.New(":9000", handler,
+    grpcserver.WithMTLS(src, authz),
+    grpcserver.WithAutoServiceDiscovery(registries),
+)
+
+// 客户端：同一个 src；若实例声明了 tls_identity，还会要求服务端证书身份与之一致
+conn, err := grpcclient.Dial("etcd://127.0.0.1:2379/helloworld.Greeter",
+    grpcclient.WithMTLS(src, authz))
+```
+
+要点：
+
+- **不校验主机名，按身份校验。** 注册中心返回 IP，拨号用的是服务名，都不适合做证书名。
+  框架改为"CA 链校验 + `Authorizer` 判定身份"，推荐在证书 URI SAN 中放 SPIFFE ID
+  （`spiffe://<信任域>/<路径>`）。内置 `AuthorizeID`、`AuthorizeMemberOf`、`AuthorizeDNS`
+  （兼容只有 DNS SAN 的传统证书）、`AuthorizeAll`，也可以自定义函数。
+- **注册中心只能收紧，不能放宽。** 本地 `authz` 始终生效。注册中心声明的身份只能让客户端在此基础上
+  要求更精确的匹配；声明格式非法时拒绝连接。注册中心无法让客户端接受 `authz` 之外的身份，也无法降级到明文。
+- **方法级鉴权。** `grpcserver.WithPeerAuthorizer(fn)` 按方法判定对端证书，拒绝时返回不含细节的
+  `PermissionDenied`；业务里可用 `grpcserver.PeerID(ctx)` 取调用方身份。注意 `fn` 也会收到健康检查方法。
+- **测试。** `pkg/security/mtls/mtlstest` 提供内存 CA，可一行签发带 SPIFFE ID 的证书。
+- **限制。** Kubernetes 注册中心从 Service 资源读 metadata，不会写入 `tls_identity`，
+  此时只有本地 `authz` 生效。证书已由服务网格（Istio、Linkerd sidecar）接管时，业务进程应继续用明文。
+
 ## 实现原理
 
 1. **服务发现**：使用gRPC内置的 `GetServiceInfo()` 方法获取已注册的服务信息

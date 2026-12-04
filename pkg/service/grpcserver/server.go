@@ -115,7 +115,7 @@ func WithTLS(certFile, keyFile string) Option {
 	}
 }
 
-// WithTLSConfig 通过自定义 tls.Config 启用 TLS，适合需要 mTLS 或自定义 CA 的场景。
+// WithTLSConfig 通过自定义 tls.Config 启用 TLS，适合自定义 CA 等场景；mTLS 优先用 WithMTLS。
 func WithTLSConfig(cfg *tls.Config) Option {
 	return func(s *Server) {
 		s.grpcOpts = append(s.grpcOpts, grpc.Creds(credentials.NewTLS(cfg)))

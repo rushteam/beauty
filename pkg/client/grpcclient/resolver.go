@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"maps"
 
+	"github.com/rushteam/beauty/pkg/security/mtls"
 	"github.com/rushteam/beauty/pkg/service/discover"
 	grpcattr "google.golang.org/grpc/attributes"
 	"google.golang.org/grpc/resolver"
@@ -77,13 +78,17 @@ func (m metadataAttr) Equal(o any) bool {
 func buildState(services []discover.ServiceInfo) resolver.State {
 	addrs := make([]resolver.Address, 0, len(services))
 	for _, s := range services {
-		var balAttr *grpcattr.Attributes
+		var attr, balAttr *grpcattr.Attributes
 		if len(s.Metadata) > 0 {
 			// Clone：Attributes 值写入后不可再改；共享上游 map 会被悄然污染。
 			balAttr = balAttr.WithValue(metadataAttrKey{}, metadataAttr(maps.Clone(s.Metadata)))
 		}
+		if id := s.Metadata[mtls.MetaIdentity]; id != "" {
+			attr = attr.WithValue(identityAttrKey{}, id)
+		}
 		addrs = append(addrs, resolver.Address{
 			Addr:               s.Addr,
+			Attributes:         attr,
 			BalancerAttributes: balAttr,
 		})
 	}

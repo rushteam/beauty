@@ -71,7 +71,6 @@ jobs:
           - mcp
           - mcpagent
           - mcpauth
-          - mcpskills
           - mdrt
           - memoryvector
           - modbus

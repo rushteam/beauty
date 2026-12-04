@@ -1,4 +1,4 @@
-package mcpskills_test
+package skills_test
 
 import (
 	"path"
@@ -8,7 +8,8 @@ import (
 	ext "github.com/modelcontextprotocol/go-sdk/extensions/skills"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/rushteam/beauty/contrib/mcpskills"
+	"github.com/rushteam/beauty/contrib/mcp"
+	"github.com/rushteam/beauty/contrib/mcp/skills"
 )
 
 const deploySkill = "---\r\nname: deploy\r\ndescription: Deploy a site.\r\nmetadata:\r\n  owner: web\r\nversion: 2\r\nupdated: 2026-12-01\r\n---\r\n# Deploy\r\n"
@@ -44,10 +45,8 @@ func connect(t *testing.T, srv *sdk.Server) *sdk.ClientSession {
 }
 
 func TestRegisterServesSkillsAndResources(t *testing.T) {
-	opts := &sdk.ServerOptions{}
-	mcpskills.Enable()(opts)
-	srv := sdk.NewServer(&sdk.Implementation{Name: "skills", Version: "1"}, opts)
-	if err := mcpskills.Register(srv, catalog()); err != nil {
+	srv := mcp.NewServer("skills", "1", skills.Enable())
+	if err := skills.Register(srv, catalog()); err != nil {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
@@ -106,7 +105,7 @@ func TestRegisterServesSkillsAndResources(t *testing.T) {
 func TestRegisterRejectsInvalidCatalogs(t *testing.T) {
 	for name, tc := range map[string]struct {
 		fsys fstest.MapFS
-		opts []mcpskills.Option
+		opts []skills.Option
 	}{
 		"empty":          {fsys: fstest.MapFS{"README.md": {Data: []byte("x")}}},
 		"no SKILL.md":    {fsys: fstest.MapFS{"a/notes.md": {Data: []byte("x")}}},
@@ -115,12 +114,12 @@ func TestRegisterRejectsInvalidCatalogs(t *testing.T) {
 		"no description": {fsys: fstest.MapFS{"a/SKILL.md": {Data: []byte("---\nname: a\n---\n")}}},
 		"filtered file": {
 			fsys: catalog(),
-			opts: []mcpskills.Option{mcpskills.WithFileFilter(func(name string) bool { return path.Ext(name) == ".md" })},
+			opts: []skills.Option{skills.WithFileFilter(func(name string) bool { return path.Ext(name) == ".md" })},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := sdk.NewServer(&sdk.Implementation{Name: "skills", Version: "1"}, nil)
-			if err := mcpskills.Register(srv, tc.fsys, tc.opts...); err == nil {
+			if err := skills.Register(srv, tc.fsys, tc.opts...); err == nil {
 				t.Fatal("invalid catalog was registered")
 			}
 		})

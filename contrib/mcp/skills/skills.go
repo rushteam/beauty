@@ -1,19 +1,16 @@
-// Package mcpskills 把一个目录树(通常是 go:embed 的 Skill 目录)发布成 MCP Skills
+// Package skills 把一个目录树(通常是 go:embed 的 Skill 目录)发布成 MCP Skills
 // 扩展(SEP-2640)的静态目录,同时把每个文件注册为普通 MCP Resource:
 //
-//	//go:embed skills
+//	//go:embed catalog
 //	var catalog embed.FS
 //
-//	srv := mcp.NewServer("svc", version, mcpskills.Enable())
-//	sub, _ := fs.Sub(catalog, "skills")
-//	if err := mcpskills.Register(srv, sub); err != nil { ... }
+//	srv := mcp.NewServer("svc", version, skills.Enable())
+//	sub, _ := fs.Sub(catalog, "catalog")
+//	if err := skills.Register(srv, sub); err != nil { ... }
 //
 // 支持 Skills 扩展的客户端用 skills/list、skills/get 发现,再用 resources/read 读取文件;
 // 只支持基础 Resources 的客户端也能在资源列表里看到同样的文件。两种访问都经过端点已有的鉴权。
-//
-// 独立模块:Skills 扩展目前只在 go-sdk 的预发布版本中提供,单独成模块可让 contrib/mcp
-// 继续停留在正式版 SDK 上。本包不依赖 beauty 的其它模块。
-package mcpskills
+package skills
 
 import (
 	"bytes"
@@ -30,12 +27,13 @@ import (
 	ext "github.com/modelcontextprotocol/go-sdk/extensions/skills"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.yaml.in/yaml/v3"
+
+	"github.com/rushteam/beauty/contrib/mcp"
 )
 
-// Enable 返回创建 server 时用的选项,在 capabilities 中声明 Skills 扩展。
-// 返回值可直接传给 contrib/mcp.NewServer。
-func Enable() func(*sdk.ServerOptions) {
-	return func(o *sdk.ServerOptions) {
+// Enable 返回 mcp.NewServer 的选项,在 capabilities 中声明 Skills 扩展。
+func Enable() mcp.ServerOption {
+	return func(o *mcp.ServerOptions) {
 		if o.Capabilities == nil {
 			o.Capabilities = &sdk.ServerCapabilities{}
 		}
@@ -71,7 +69,7 @@ func Register(server *sdk.Server, fsys fs.FS, opts ...Option) error {
 	}
 	dirs, err := fs.ReadDir(fsys, ".")
 	if err != nil {
-		return fmt.Errorf("mcpskills: read catalog: %w", err)
+		return fmt.Errorf("skills: read catalog: %w", err)
 	}
 	var entries []*ext.Skill
 	for _, dir := range dirs {
@@ -80,12 +78,12 @@ func Register(server *sdk.Server, fsys fs.FS, opts ...Option) error {
 		}
 		entry, err := register(server, fsys, dir.Name(), o)
 		if err != nil {
-			return fmt.Errorf("mcpskills: skill %s: %w", dir.Name(), err)
+			return fmt.Errorf("skills: skill %s: %w", dir.Name(), err)
 		}
 		entries = append(entries, entry)
 	}
 	if len(entries) == 0 {
-		return fmt.Errorf("mcpskills: catalog contains no skill directories")
+		return fmt.Errorf("skills: catalog contains no skill directories")
 	}
 	return ext.Add(server, entries, &ext.ServerOptions{Limits: o.limits})
 }

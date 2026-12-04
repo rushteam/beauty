@@ -178,10 +178,45 @@ sess, _ = mcp.DialHTTP(ctx, "my-agent", endpoint, mcp.WithHTTPClient(hc))
 srv.AddReceivingMiddleware(mcp.LoggingMiddleware(slog.Default()))
 ```
 
-## Skills
+## Skills:`mcp/skills`
 
-通过 Skills 扩展(SEP-2640)发布 Skill 目录见 [`contrib/mcpskills`](../mcpskills);
-扩展能力须在创建 server 时声明:`mcp.NewServer(name, version, mcpskills.Enable())`。
+把一个目录树(通常是 `go:embed` 的 Skill 目录)发布成 MCP **Skills 扩展**(SEP-2640)的静态目录,
+同时把每个文件注册为普通 MCP Resource。支持扩展的客户端用 `skills/list`、`skills/get` 发现 Skill,
+再用 `resources/read` 读取文件;只支持基础 Resources 的客户端也能在资源列表里看到同样的文件。
+
+```
+catalog/
+├── deploy/
+│   ├── SKILL.md            # 以 YAML frontmatter 开头,name 须等于目录名
+│   └── references/steps.md
+└── review/
+    └── SKILL.md
+```
+
+```go
+import "github.com/rushteam/beauty/contrib/mcp/skills"
+
+//go:embed catalog
+var catalog embed.FS
+
+srv := mcp.NewServer("svc", version, skills.Enable()) // 扩展能力须在创建时声明
+sub, _ := fs.Sub(catalog, "catalog")
+if err := skills.Register(srv, sub); err != nil {
+    return err
+}
+```
+
+- 根目录下每个子目录是一个 Skill,文件 URI 为 `skill://<目录名>/<相对路径>`。
+- 清单带每个文件的 SHA-256 摘要和字节数,客户端可用 go-sdk 的 `skills.VerifyResource` 校验内容。
+- `SKILL.md` 的 frontmatter 须含与目录名一致的 `name` 和非空 `description`;解析规则与 SDK
+  校验一致(兼容 CRLF,时间戳保留原字符串),注册时用 `VerifySkillMD` 自检。
+- `.md` 以 `text/markdown` 发布,其它按扩展名推断;UTF-8 文本放 `text`,二进制放 `blob`。
+- `WithFileFilter` 限制可发布的文件,遇到被拒绝的文件直接报错,避免误发布;`WithLimits` 替换
+  默认的互通基线上限(`BaselineLimits()`)。
+- 资源读取经过端点已有的鉴权(如 `Resource.Mount`),有状态和无状态模式都可用。
+
+Skills 扩展目前只在 go-sdk 的 main 分支提供,本模块因此依赖 go-sdk 的伪版本;go-sdk 发布包含
+`extensions/skills` 的正式版后改为依赖该版本。
 
 ## 测试:`mcptest`
 

@@ -64,8 +64,7 @@ cd contrib/gorm && go test ./...
 | [`contrib/agones`](agones) | Agones GameServer 生命周期 × `pkg/game/gameroom`(Ready/Drain/Shutdown + WatchContext);`Roster` 按名字登记多 Fleet,分配时带上 namespace | agones.dev/agones |
 | [`contrib/vector`](vector) | 向量存储 / RAG 语义检索:Store 接口 + 内存实现,配 llm 搭 RAG | 无(纯 stdlib) |
 | [`contrib/memoryvector`](memoryvector) | 胶水:Embedder + vector → `llm/agent/memory.Store`(语义长期记忆) | llm + vector |
-| [`contrib/mcp`](mcp) | Model Context Protocol:把服务暴露成 AI 工具(server)+ 消费(client),struct→schema 自动反射;OAuth 受保护资源一次挂载、令牌内省、无状态部署、浏览器引导、请求日志、`mcptest` | modelcontextprotocol/go-sdk |
-| [`contrib/mcpskills`](mcpskills) | 把 `go:embed` 的 Skill 目录发布为 MCP Skills 扩展(SEP-2640)目录,并同时注册为普通 Resources | go-sdk(预发布版) + yaml |
+| [`contrib/mcp`](mcp) | Model Context Protocol:把服务暴露成 AI 工具(server)+ 消费(client),struct→schema 自动反射;OAuth 受保护资源一次挂载、令牌内省、无状态部署、浏览器引导、请求日志、Skills 扩展发布(`mcp/skills`)、`mcptest` | modelcontextprotocol/go-sdk + yaml |
 | [`contrib/mcpagent`](mcpagent) | 胶水:把 `mcp` 的远程工具桥接成 `llm/agent.Tool`,喂给 agent.Runner 的工具循环 | llm + mcp + go-sdk |
 | [`contrib/mcpauth`](mcpauth) | 胶水:用核心 `pkg/middleware/auth` 的 Authenticator/Authorizer 保护 MCP 端点,工具里 `auth.GetUserFromContext` 取用户 | 核心 + mcp + go-sdk |
 | [`contrib/wasm`](wasm) | WebAssembly 插件运行时(wazero):沙箱化 wasm 模块 + host functions + "HTTP 中间件即 wasm" | tetratelabs/wazero |
@@ -96,7 +95,6 @@ TLS 钩子(本地联调暂用 `replace`,发布前去掉);`contrib/gorm`、`contr
 (其中 `llm`/`vector` 纯标准库、零外部依赖;`mcp` 的 `Service` 结构上满足 `beauty.Service`)。
 `contrib/mcpagent` 不依赖核心,但依赖 `llm` 与 `mcp`(胶水模块,`go.mod` 用 `replace` 本地联调)。
 `contrib/mcpauth` 依赖核心与 `mcp`(胶水模块),让 `mcp` 本身保持不依赖核心。
-`contrib/mcpskills` 只依赖 go-sdk:Skills 扩展目前只在 go-sdk 预发布版本中提供,单独成模块让 `mcp` 继续停留在正式版 SDK 上。
 `contrib/wasm` 不依赖核心,仅依赖 wazero(纯 Go),可独立使用。
 
 ## 版本

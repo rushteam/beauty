@@ -14,11 +14,11 @@
 //   - introspect.go 令牌内省校验器(RFC 7662 语义,内省后端可插拔);
 //   - browser.go    浏览器直接打开端点时转给说明页,MCP 客户端请求不受影响;
 //   - logging.go    请求日志中间件;
+//   - skills/       通过 Skills 扩展(SEP-2640)发布 Skill 目录,同时注册为普通 Resources;
 //   - mcptest/      测试辅助:经 httptest 建立带 Bearer token 的 MCP 会话。
 //
 // 想复用 beauty 核心 pkg/middleware/auth 的 Authenticator/Authorizer(与普通 HTTP 接口
 // 同一套用户与权限模型)时,用胶水模块 contrib/mcpauth,本包保持不依赖核心。
-// 通过 Skills 扩展(SEP-2640)发布 Skill 目录用 contrib/mcpskills。
 //
 // 边界(机制而非策略):工具的业务逻辑、token 如何校验(JWT/introspection)、授权服务器、
 // 具体 schema 都由使用方定;本包只做"协议 + 注册 + 传输 + 授权接线 + beauty 挂载"。
@@ -45,7 +45,7 @@ type (
 type ServerOption func(*ServerOptions)
 
 // NewServer 创建一个 MCP server(name/version 会在 initialize 握手里报给客户端)。
-// 扩展的能力声明须在创建时给出,如 contrib/mcpskills.Enable()。
+// 扩展的能力声明须在创建时给出,如 skills.Enable()。
 func NewServer(name, version string, opts ...ServerOption) *Server {
 	var o *ServerOptions
 	if len(opts) > 0 {

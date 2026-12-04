@@ -6,7 +6,7 @@ toolchain go1.26.5
 
 require (
 	github.com/dop251/goja v0.0.0-20261116234614-2eded47d7035
-	github.com/rushteam/beauty/contrib/llm v1.7.0
+	github.com/rushteam/beauty/contrib/llm v1.14.0
 )
 
 require (

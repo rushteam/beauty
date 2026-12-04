@@ -11,6 +11,11 @@ go.work.sum
 
 # 误提交的构建产物(根锚定,避免误伤 contrib/console、examples/console 目录)
 /console
+/slg-world
+/tools/beauty
+
+# 本地 etcd 数据目录
+default.etcd/
 
 # 独立模块示例在其目录下 go build 生成的同名二进制
 /examples/agentservice/agentservice

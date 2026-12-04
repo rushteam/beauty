@@ -23,6 +23,9 @@ const (
 // ErrMaxSteps 表示循环到达 MaxSteps 仍未得到终态回复。
 var ErrMaxSteps = errors.New("agent: reached max steps without final response")
 
+// ErrOutputSchema 表示终态输出在重试后仍不符合 Runner.OutputSchema。
+var ErrOutputSchema = errors.New("agent: final output does not match output schema")
+
 // ErrConsecutiveErrors 表示连续多轮工具调用全部失败,触发熔断。
 var ErrConsecutiveErrors = errors.New("agent: too many consecutive tool errors, circuit broken")
 

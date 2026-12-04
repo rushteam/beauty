@@ -18,6 +18,7 @@ import (
 	"github.com/rushteam/beauty/contrib/llm"
 	"github.com/rushteam/beauty/contrib/llm/agent/checkpoint"
 	"github.com/rushteam/beauty/contrib/llm/agent/compaction"
+	"github.com/rushteam/beauty/contrib/llm/schema"
 )
 
 // Permission 是工具调用权限三态。
@@ -326,7 +327,18 @@ type Runner struct {
 	Hooks          Hooks
 	Mailbox        *Mailbox // 统一注入信箱(user 插话 + system 上下文)
 	RepairToolArgs bool
-	Compaction     compaction.Strategy
+	// ValidateToolArgs 在调用工具前用 Tool.Def.Parameters 校验参数(见 llm/schema 支持的子集)。
+	// 校验失败不调用工具,把错误文本作为工具结果喂回模型。
+	ValidateToolArgs bool
+	// OutputSchema 非空时,终态文本必须是符合该 JSON Schema 的 JSON(允许外层 ```json 代码块)。
+	// 不符合时把错误反馈给模型重新生成,最多 OutputRetries 次,之后 run 以 ErrOutputSchema 结束。
+	OutputSchema json.RawMessage
+	// OutputRetries 是输出不符合 OutputSchema 时的重试次数。零值为 2;负数表示不重试。
+	OutputRetries int
+	Compaction    compaction.Strategy
+	// CompactionStallLimit 是压缩连续改动了上下文却没让它变小的允许次数,达到后 run 以
+	// compaction.ErrCompactionStalled 结束。零值为 3。
+	CompactionStallLimit int
 
 	// Scope 在每步模型调用前过滤可用工具子集。nil 时使用全部 Tools。
 	Scope ToolScope
@@ -695,6 +707,15 @@ func (r *Runner) dispatch(ctx context.Context, byName map[string]Tool, tc llm.To
 	if r.RepairToolArgs && len(args) > 0 && !json.Valid(args) {
 		if fixed, ok := RepairJSON(args); ok {
 			args = fixed
+		}
+	}
+	if r.ValidateToolArgs && len(t.Def.Parameters) > 0 {
+		if len(args) == 0 {
+			args = json.RawMessage(`{}`)
+		}
+		// 校验失败作为工具结果返回,模型可据此改参数重试(与工具报错的处理一致)。
+		if err := schema.Validate(t.Def.Parameters, args); err != nil {
+			return "error: invalid arguments for " + tc.Name + ": " + err.Error(), nil
 		}
 	}
 	out, err := t.Call(ctx, args)

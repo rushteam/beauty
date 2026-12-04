@@ -65,6 +65,7 @@ sub := kafka.NewSubscriber([]string{"localhost:9092"}) // pub/sub 实现 pkg/mes
 	{Name: "proxywasm", Summary: "Proxy-Wasm 插件作为 HTTP 中间件运行"},
 	{Name: "rabbitmq", Summary: "mq 的 RabbitMQ 实现"},
 	{Name: "redisqueue", Summary: "Redis 分布式任务队列(BullMQ 风格)"},
+	{Name: "rlm", Summary: "RLM 代码执行 agent:长文本作为 REPL 变量 context,goja 沙箱 + llm_query/FINAL"},
 	{Name: "redisstream", Summary: "mq 的 Redis Streams 实现"},
 	{Name: "s3blob", Summary: "blob.Bucket 的 S3 实现(AWS/MinIO/R2/OSS)",
 		Usage: `bucket, err := s3blob.New(s3blob.Config{Endpoint: "s3.amazonaws.com", Bucket: "my-bucket", Region: "us-east-1", AccessKey: ak, SecretKey: sk, UseSSL: true})`},

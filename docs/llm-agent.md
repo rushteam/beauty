@@ -69,6 +69,8 @@ Agent 运行时  llm/agent（循环、编排、技能、会话、审批）
 
 装饰器叠在任意 `Client` 上，agent 循环里的每一次模型调用都会经过它们：`Fallback`、`Retry`（流已经开始产出则不再重试）、`StallTimeout`（流式空闲超时）、`Metered`、`Budget`、输入/输出 `Guard`、`Cache`。
 
+`Budget` 是单个 client 的累计上限。要做 run ⊂ session ⊂ 租户 这类层级限额，用 `llm.NewBudgetPool(name, max)` 建树，再 `llm.WithBudgetPool(client, node)` 包一层：一次调用同时计入所有祖先，任一层耗尽都会在发起前拒绝，错误文本带出是哪一层。
+
 `llm/prompt` 把人设、技能目录、规划指令、RAG、护栏声明成 Slot，按位置和优先级在每次模型调用前组装进 `Request`。
 
 经 Higress 这类 AI 网关出站时，换 `WithBaseURL` 即可，见 [Higress AI 网关](higress-ai-gateway.md)。
@@ -87,6 +89,9 @@ Agent 运行时  llm/agent（循环、编排、技能、会话、审批）
 - **持久信箱**。`inbox` 是 agent 之间的异步消息：先落 `Store` 再投递，接收方一轮成功结束才记回执（at-least-once）。投递分 steer（运行中插入）、queued（空闲时单独唤起一轮）、next_turn（不唤起）。模型只看有界摘要，按需 `message_read` 读全文、`message_complete` 完成；消息带修订号，过期的完成或延后会被拒绝。`Worker` 负责空闲唤起，没有进展时退避。
 - **历史与上下文分离**。`HistoryProvider` 负责会话加载和落盘；`ContextProvider` 负责 RAG、Skills、`AGENTS.md`。消息带来源标记，避免历史被重复写入。
 - **压缩与恢复**。工具参数 JSON 可修复。上下文压缩有滑动窗口、截断、工具结果压缩，以及需要再调模型的摘要。发给模型前会补上没有结果的工具调用。`Recovery` 处理上下文超长和输出 token 超限；可选在流式中途遇到临时错误时发 `EventDiscard` 作废已推送的 token 并整条重来。超大工具输出可用 `artifact.Offloader` 转存，模型只拿预览和引用，再按需分段读取或检索原文。
+- **压缩停滞守卫**。`Runner.CompactionStallLimit`（默认 3）：连续多次压缩后上下文没有变小就返回 `compaction.ErrCompactionStalled`，避免压缩与工具循环互相抬高 token。压缩后变小则计数清零；内容没变不计数。
+- **输出 Schema 校验**。设 `Runner.OutputSchema`（JSON Schema 子集）后，终态文本会被校验；不合格时把错误作为用户消息回灌，最多重试 `OutputRetries` 次（默认 2，负数关闭），仍不合格返回 `agent.ErrOutputSchema`。代码块外的 ```json 包裹会先剥掉。
+- **工具参数校验**。`Runner.ValidateToolArgs` 打开后，参数不过 `Tool.Def.Parameters` 时工具不会被调用，错误文本（带 JSON 路径）作为工具结果回给模型。
 - **工具范围**。`ToolScope` 按步过滤可见工具。子 agent 可以用 `AgentAsTool` 包成父 agent 的一个工具，子 agent 暂停会冒泡到父级。
 - **检查点**。暂停快照进 `RunStore`（默认进程内）。`Registry` 按 request id 跟踪运行中的调用，用于取消和查状态。
 

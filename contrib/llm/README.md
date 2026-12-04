@@ -83,6 +83,8 @@ cli := llm.Metered(
   `Recovery.MaxRegenerations` 丢弃重来。`IsTransient(err)` 判断错误是否值得重试(卡住、限流、5xx、连接中断)。
 - **`Metered(c, hook)`**:生成完成后回调用量与耗时——接哪(OTel/日志/账单)由你定,故本包不绑 OTel。
 - **`Budget(c, maxTokens)`**:累计 token 预算;超限立即返回 `ErrBudgetExceeded`。`.Used()` / `.Remaining()` / `.Reset()` 观察与重置。
+- **`NewBudgetPool(name, max)` + `WithBudgetPool(c, node)`**:可嵌套的层级预算(run ⊂ session ⊂ 租户)。
+  一次调用计入所有祖先;任一层耗尽则在发起前拒绝,错误文本带出层名。`Child(name, max)` 建子节点,`max<=0` 只统计不限额。
 - **`Guard(c, checks...)`**:调下游前跑**输入**护栏,任一命中即拦截返回 `*GuardError`(见下)。
 - **`GuardOutput(c, checks...)`**:模型回复后跑**输出**护栏;命中则 Generate 返错,Stream yield error。
 
@@ -397,7 +399,13 @@ review, _ := out.Unmarshal(resp) // review 是 Review 类型
 三个 opt-in、纯确定性(不额外调模型)的开关,按需打开:
 
 - **`RepairToolArgs`**:模型给出的 tool_call 参数常"几乎合法"(尾逗号、单引号、裸 key、被 ``` 围栏包住、
-  JS/Py 常量、注释)。开启后,当参数 `json.Valid` 失败时先用 `agent.RepairJSON` 尽力修复。
+   JS/Py 常量、注释)。开启后,当参数 `json.Valid` 失败时先用 `agent.RepairJSON` 尽力修复。
+- **`ValidateToolArgs`**:参数修复后仍用 `Tool.Def.Parameters`(JSON Schema 子集,见 `contrib/llm/schema`)校验。
+  不通过则工具不被调用,错误文本(含 JSON 路径)作为工具结果回给模型。
+- **`OutputSchema`** + **`OutputRetries`**:终态文本需符合给定 Schema;不符合时把错误回灌,最多重试 2 次
+  (负数关闭),仍不符合返回 `agent.ErrOutputSchema`。外层 ```json 包裹会先剥掉。
+- **`CompactionStallLimit`**:连续 N 次压缩后上下文没有变小即返回 `compaction.ErrCompactionStalled`(默认 3)。
+  未改动内容不计数。
 - **`Compaction`**:可插拔的上下文压缩策略(`compaction.Strategy`),在每轮模型调用前压缩历史。
   内置策略:`SlidingWindow`(滑动窗口)、`Truncation`(截断)、`ToolResults`(压缩工具结果)、
   `Summarization`(摘要,需调模型)。

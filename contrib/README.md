@@ -57,7 +57,7 @@ cd contrib/gorm && go test ./...
 | [`contrib/ginadapt`](ginadapt) | Gin ↔ beauty HTTP 中间件适配:标准 `func(http.Handler) http.Handler` 转 `gin.HandlerFunc` | gin-gonic/gin |
 | [`contrib/graphql`](graphql) | GraphQL/BFF 层:gqlgen schema-first 封装为 beauty.Service + DataLoader + 复杂度限制 + APQ + 认证透传 + Federation + Subscription(WS/SSE) | 99designs/gqlgen |
 | [`contrib/elasticsearch`](elasticsearch) | Elasticsearch 集成:健康 / 搜索 / 写入,暴露原始 JSON | go-elasticsearch/v8 |
-| [`contrib/llm`](llm) | provider 无关 LLM 客户端:对话/流式/embedding/**工具调用** + Fallback/Retry/Metered/**Guard 护栏** + 多厂商(OpenAI 兼容 / Anthropic / **AWS Bedrock**)+ 薄 **agent 循环**(`llm/agent`,含审批/流式事件/Steer/Hooks + 统一 Agent 接口/**Planner**/**Team 移交**/**Parallel 并发**/**BestOfN**/**VerifyLoop** 编排 + 工具参数 **JSON 容错**/运行内**上下文压缩**/消息合并)+ **会话记忆** + **Agent Skills** | 无(纯 stdlib) |
+| [`contrib/llm`](llm) | provider 无关 LLM 客户端:对话/流式/embedding/**工具调用** + Fallback/Retry/Metered/**Guard 护栏** + 多厂商(OpenAI 兼容 / Anthropic / **AWS Bedrock**)+ 薄 **agent 循环**(`llm/agent`,含审批/流式事件/Steer/Hooks + 统一 Agent 接口/**Planner**/**Team 移交**/**Parallel 并发**/**BestOfN**/**VerifyLoop** 编排 + 工具参数 **JSON 容错**/运行内**上下文压缩**(含**停滞守卫**)/**输出 Schema 校验**/**工具参数校验**/**层级预算 BudgetPool**/消息合并)+ **会话记忆** + **Agent Skills** | 无(纯 stdlib) |
 | [`contrib/llmsession`](llmsession) | `llm/agent/session.Store` 的 SQLite / Redis 实现 | modernc.org/sqlite、go-redis |
 | [`contrib/llmcheckpoint`](llmcheckpoint) | `llm/agent` RunStore / CheckpointStore 的 SQLite / Redis 持久化 | llm + modernc.org/sqlite、go-redis |
 | [`contrib/llmservice`](llmservice) | 胶水:把 llm/agent 包装为 beauty.Service;worker 池 + SSE HTTP + MQ 消费 + 分布式锁/亲和路由 | llm + beauty core |
@@ -71,6 +71,7 @@ cd contrib/gorm && go test ./...
 | [`contrib/proxywasm`](proxywasm) | Proxy-Wasm ABI v0.2.1 兼容:Higress/Envoy 生态 WASM 插件无需修改即可作为 Beauty HTTP 中间件运行;HTTP Filter 子集(header/body/log/properties/send_local_response) | tetratelabs/wazero |
 | [`contrib/s3blob`](s3blob) | `pkg/store/blob.Bucket` 的 S3 实现(AWS S3 / MinIO / R2 / OSS / COS 等 S3 协议存储):桶内前缀隔离、Range 下载、预签名直链 | minio/minio-go/v7 |
 | [`contrib/jsvm`](jsvm) | JavaScript 扩展层(PocketBase JSVM 风格,goja 纯 Go):脚本里 `routerAdd`/`routerUse`/`cronAdd`/`hookAdd`/`eventSubscribe` 注册扩展,`$app`/`$http`/`$security`/`$filesystem`/`$os` 访问核心能力;实例池并发、超时中断、panic 自动重建实例;`WithGlobal` 暴露自定义 Go 能力 | dop251/goja |
+| [`contrib/rlm`](rlm) | Recursive Language Model 风格的代码执行 agent:长文本作为 REPL 变量 `context`,goja 沙箱内用 `print` / `llm_query` / `FINAL` 逐段推理;子调用次数、单块执行时长、输出长度均有上限;`Agent.Tool` 可挂到上层 agent | dop251/goja、llm |
 | [`contrib/mdrt`](mdrt) | Markdown 即代码:监听受限方言的 spec,下降成 jsvm 脚本并热切换;行为段由 LLM 生成函数体,例子不过不换代 | jsvm + llm |
 | [`contrib/wasmagent`](wasmagent) | 胶水:把 `wasm` 的沙箱执行能力接到 `llm/agent`(技能脚本 wasm 执行 + wasm 模块即 agent.Tool) | wasm + llm |
 | [`contrib/wasmopa`](wasmopa) | OPA 策略即 wasm:Rego 编译的 wasm 实现 `pkg/api/authz.Enforcer`,纯 Go 策略求值 | tetratelabs/wazero |

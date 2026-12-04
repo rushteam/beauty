@@ -85,6 +85,7 @@ jobs:
           - rabbitmq
           - redisqueue
           - redisstream
+          - rlm
           - s3blob
           - spire
           - sqldb

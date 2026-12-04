@@ -10,6 +10,7 @@ import (
 
 	"github.com/rushteam/beauty/contrib/llm"
 	"github.com/rushteam/beauty/contrib/llm/agent/checkpoint"
+	"github.com/rushteam/beauty/contrib/llm/agent/compaction"
 )
 
 var _ Agent = (*Runner)(nil)
@@ -258,6 +259,8 @@ func (r *Runner) runLoop(ctx context.Context, runID string, req llm.Request, msg
 
 	var last *llm.Response
 	var consecutiveErrors int
+	var outputRetries int
+	stall := &compaction.StallGuard{Limit: r.CompactionStallLimit}
 	maxConsecErrors := r.MaxConsecutiveErrors
 	if maxConsecErrors <= 0 {
 		maxConsecErrors = DefaultMaxConsecutiveErrors
@@ -305,6 +308,9 @@ func (r *Runner) runLoop(ctx context.Context, runID string, req llm.Request, msg
 		}
 		if r.Compaction != nil {
 			compact, err := r.Compaction.Compact(ctx, req.Messages)
+			if err == nil {
+				err = stall.Observe(req.Messages, compact)
+			}
 			if err != nil {
 				out := outcomeError(runID, last, msgs, err)
 				r.afterTurn(ctx, &out)
@@ -345,6 +351,19 @@ func (r *Runner) runLoop(ctx context.Context, runID string, req llm.Request, msg
 		r.emitEvent(ctx, runID, emit, Event{Type: EventStep, Step: step, Response: resp, RunID: runID})
 
 		if len(resp.ToolCalls) == 0 {
+			if verr := r.checkOutput(resp.Content); verr != nil {
+				if outputRetries < r.outputRetryLimit() {
+					outputRetries++
+					msgs = append(msgs,
+						llm.Message{Role: llm.Assistant, Content: resp.Content, Source: llm.SourceModel},
+						llm.Message{Role: llm.User, Content: "输出不符合要求:" + verr.Error() + "。请只输出符合 schema 的 JSON。", Source: llm.SourceMiddleware},
+					)
+					continue
+				}
+				out := outcomeError(runID, resp, msgs, fmt.Errorf("%w: %v", ErrOutputSchema, verr))
+				r.afterTurn(ctx, &out)
+				return out
+			}
 			_ = r.Store.Delete(ctx, runID)
 			r.appendCheckpoint(ctx, runID, checkpoint.NewEvent(checkpoint.TypeRunCompleted, runID).WithStep(step))
 			out := outcomeDone(runID, resp, msgs)

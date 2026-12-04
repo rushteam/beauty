@@ -9,6 +9,7 @@ import (
 
 	governancecb "github.com/rushteam/beauty/pkg/governance/circuitbreaker"
 	governancerouter "github.com/rushteam/beauty/pkg/governance/router"
+	"github.com/rushteam/beauty/pkg/security/mtls"
 	"github.com/rushteam/beauty/pkg/service/discover"
 	"github.com/rushteam/beauty/pkg/store/loadbalance"
 	"github.com/rushteam/beauty/pkg/utils/selector"
@@ -45,7 +46,7 @@ func toHTTPServiceNodes(services []discover.ServiceInfo) []httpServiceNode {
 	return nodes
 }
 
-// toHTTPServiceNode 从 Metadata 解析权重(默认 100)与 scheme(默认 http)。
+// toHTTPServiceNode 从 Metadata 解析权重(默认 100)与 scheme(默认 http;实例声明 mTLS 时默认 https)。
 func toHTTPServiceNode(s discover.ServiceInfo) httpServiceNode {
 	w := 100
 	if v, ok := s.Metadata["weight"]; ok {
@@ -54,6 +55,9 @@ func toHTTPServiceNode(s discover.ServiceInfo) httpServiceNode {
 		}
 	}
 	scheme := "http"
+	if s.Metadata[mtls.MetaMode] == mtls.ModeMTLS {
+		scheme = "https"
+	}
 	if v, ok := s.Metadata["scheme"]; ok && v != "" {
 		scheme = v
 	}

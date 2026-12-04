@@ -173,8 +173,11 @@ Key points:
 - **Identity, not hostname.** The registry returns IPs and the dial authority is the service name, neither of which is a good certificate name. Verification is "CA chain + `Authorizer`", ideally on a SPIFFE ID in the URI SAN (`spiffe://<trust-domain>/<path>`). Built-ins: `AuthorizeID`, `AuthorizeMemberOf`, `AuthorizeDNS` (for legacy DNS-SAN certificates), `AuthorizeAll`; any custom function works too.
 - **The registry can only tighten, never widen.** The local `authz` always applies; an advertised identity only adds a stricter match, and a malformed one rejects the connection. The registry cannot make the client accept an identity outside `authz`, nor downgrade to plaintext.
 - **Per-method authorization.** `grpcserver.WithPeerAuthorizer(fn)` checks the peer certificate per method and returns a detail-free `PermissionDenied`; handlers can read the caller via `grpcserver.PeerID(ctx)`. Note that `fn` also sees health-check methods.
+- **HTTP works the same way.** `webserver.WithMTLS` also advertises `scheme=https`; the discovery HTTP client uses `resty.WithHTTPMTLS(src, authz)`, which always uses https (never falls back to plaintext for undeclared instances) and verifies each instance's advertised identity. Each expected identity gets its own connection pool, so a connection verified for identity A is never reused for a request expecting identity B.
+- **Kubernetes.** Annotate the Service with `tls_mode` / `tls_identity`; the registry maps them to the same metadata keys. Without annotations only the local `authz` applies.
+- **SPIRE and federation.** `source.MTLSSource()` in `contrib/spire` returns the same `mtls.Source`. When a source implements `mtls.TrustDomainSource`, the peer certificate is verified only against the CA of its SPIFFE ID's trust domain, so a federated CA cannot impersonate identities in your own domain.
 - **Testing.** `pkg/security/mtls/mtlstest` provides an in-memory CA that issues SPIFFE certificates in one line.
-- **Limitations.** The Kubernetes registry reads metadata from Service resources and does not advertise `tls_identity`, so only the local `authz` applies there. When a service mesh (Istio/Linkerd sidecar) already handles mTLS, keep the application on plaintext.
+- **Service mesh.** When a service mesh (Istio/Linkerd sidecar) already handles mTLS, keep the application on plaintext.
 
 ## Implementation Details
 

@@ -2,6 +2,7 @@ package mtls_test
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"os"
@@ -109,6 +110,57 @@ func TestHandshake_AuthorizerRejects(t *testing.T) {
 	if !errors.Is(cliErr, mtls.ErrUnauthorized) {
 		t.Fatalf("client should reject unexpected server ID, got %v", cliErr)
 	}
+}
+
+type federatedSource struct {
+	mtls.Source
+	byTD map[string]*x509.CertPool
+}
+
+func (f federatedSource) RootsForTrustDomain(td string) (*x509.CertPool, error) {
+	if p, ok := f.byTD[td]; ok {
+		return p, nil
+	}
+	return nil, errors.New("unknown trust domain")
+}
+
+func TestHandshake_TrustDomainSource(t *testing.T) {
+	caA, caB := mtlstest.NewCA(t), mtlstest.NewCA(t)
+	srv := federatedSource{
+		Source: caA.Source("spiffe://a.example/svc/server"),
+		byTD:   map[string]*x509.CertPool{"a.example": caA.Pool(), "b.example": caB.Pool()},
+	}
+	cases := []struct {
+		name   string
+		client mtls.Source
+		ok     bool
+	}{
+		{"own domain", caA.Source("spiffe://a.example/svc/client"), true},
+		{"federated domain", caB.Source("spiffe://b.example/svc/client"), true},
+		// 联邦域的 CA 不能为本域身份背书。
+		{"federated CA impersonates own domain", caB.Source("spiffe://a.example/svc/client"), false},
+		{"unknown domain", caB.Source("spiffe://c.example/svc/client"), false},
+		{"no SPIFFE ID", caA.Source("", "client.internal"), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srvErr, _ := handshake(t,
+				mtls.ServerConfig(srv, nil),
+				mtls.ClientConfig(mtls.StaticSource(mustCert(t, c.client), caA.Pool()), nil))
+			if (srvErr == nil) != c.ok {
+				t.Fatalf("server err=%v, want ok=%v", srvErr, c.ok)
+			}
+		})
+	}
+}
+
+func mustCert(t *testing.T, src mtls.Source) tls.Certificate {
+	t.Helper()
+	c, err := src.Certificate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *c
 }
 
 func TestParseID(t *testing.T) {

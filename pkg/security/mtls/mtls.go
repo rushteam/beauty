@@ -44,6 +44,14 @@ type Source interface {
 	Roots() (*x509.CertPool, error)
 }
 
+// TrustDomainSource 是 Source 的可选扩展,用于 SPIFFE 联邦:按对端 SPIFFE ID 声明的信任域
+// 选择信任根,对端证书只用该信任域的 CA 校验。若把多个信任域的 CA 混进同一个池,
+// 联邦域的 CA 就能签发冒充本域身份的证书。实现此接口时,对端证书必须携带 SPIFFE ID。
+type TrustDomainSource interface {
+	Source
+	RootsForTrustDomain(trustDomain string) (*x509.CertPool, error)
+}
+
 // StaticSource 返回固定证书与信任根的 Source,适合测试或证书由外部管理且不轮换的场景。
 func StaticSource(cert tls.Certificate, roots *x509.CertPool) Source {
 	return &staticSource{cert: &cert, roots: roots}
@@ -90,11 +98,11 @@ func verifyPeer(src Source, authz Authorizer, usage x509.ExtKeyUsage) func(tls.C
 		if len(cs.PeerCertificates) == 0 {
 			return ErrNoPeerCertificate
 		}
-		roots, err := src.Roots()
-		if err != nil {
-			return fmt.Errorf("mtls: load roots: %w", err)
-		}
 		leaf := cs.PeerCertificates[0]
+		roots, err := peerRoots(src, leaf)
+		if err != nil {
+			return err
+		}
 		opts := x509.VerifyOptions{
 			Roots:         roots,
 			Intermediates: x509.NewCertPool(),
@@ -111,6 +119,26 @@ func verifyPeer(src Source, authz Authorizer, usage x509.ExtKeyUsage) func(tls.C
 		}
 		return authz(leaf)
 	}
+}
+
+func peerRoots(src Source, leaf *x509.Certificate) (*x509.CertPool, error) {
+	tds, ok := src.(TrustDomainSource)
+	if !ok {
+		roots, err := src.Roots()
+		if err != nil {
+			return nil, fmt.Errorf("mtls: load roots: %w", err)
+		}
+		return roots, nil
+	}
+	id, err := IDFromCert(leaf)
+	if err != nil {
+		return nil, fmt.Errorf("mtls: peer identity: %w", err)
+	}
+	roots, err := tds.RootsForTrustDomain(id.TrustDomain())
+	if err != nil {
+		return nil, fmt.Errorf("mtls: load roots for trust domain %q: %w", id.TrustDomain(), err)
+	}
+	return roots, nil
 }
 
 // SourceID 返回 Source 当前证书中的 SPIFFE ID,用于把本端身份写入服务发现 metadata。

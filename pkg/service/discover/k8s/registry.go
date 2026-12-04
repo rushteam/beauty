@@ -13,6 +13,7 @@ import (
 	"time"
 
 	beautyk8s "github.com/rushteam/beauty/pkg/infra/k8s"
+	"github.com/rushteam/beauty/pkg/security/mtls"
 	"github.com/rushteam/beauty/pkg/service/discover"
 	"github.com/rushteam/beauty/pkg/service/logger"
 	corev1 "k8s.io/api/core/v1"
@@ -350,6 +351,12 @@ func (r *Registry) endpointSliceToServiceInfos(svc *corev1.Service, eps *discove
 				}
 				for k, v := range svc.Annotations {
 					serviceInfo.Metadata["annotation."+k] = v
+				}
+				// mTLS 声明与其他注册中心使用同一 metadata key,客户端无需区分来源。
+				for _, k := range []string{mtls.MetaMode, mtls.MetaIdentity} {
+					if v, ok := svc.Annotations[k]; ok {
+						serviceInfo.Metadata[k] = v
+					}
 				}
 
 				serviceInfos = append(serviceInfos, serviceInfo)

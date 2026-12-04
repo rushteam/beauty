@@ -96,12 +96,12 @@ func (ca *CA) IssuePEM(spiffeID string, dnsNames ...string) (certPEM, keyPEM []b
 	if err != nil {
 		ca.t.Fatalf("mtlstest: create certificate: %v", err)
 	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		ca.t.Fatalf("mtlstest: marshal key: %v", err)
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
-		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
 }
 
 // Issue 同 IssuePEM,返回 tls.Certificate。

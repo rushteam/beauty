@@ -229,6 +229,21 @@ defer cli.Stop() // Stop background goroutine (idempotent)
 | `WithHTTPMaxRetries` | Extra retry count | 1 |
 | `WithHTTPRetryDelay` | Exponential backoff base | 1s |
 | `WithHTTPRetryOnDifferentNode` | Switch nodes on retry | true |
+| `WithHTTPMTLS` | Mutual TLS: force https and verify each instance's advertised identity | None (instance scheme) |
+
+## Mutual TLS (mTLS)
+
+Use `webserver.WithMTLS(src, authz)` on the server and `WithHTTPMTLS(src, authz)` on the client, sharing one `mtls.Source` (e.g. `mtls.NewFileSource` or `source.MTLSSource()` from `contrib/spire`):
+
+```go
+cli := httpclient.NewServiceDiscoveryHTTPClient(discovery, "order-svc",
+    httpclient.WithHTTPMTLS(src, mtls.AuthorizeMemberOf("prod.example.com")))
+```
+
+- Always uses https, even for instances that declare no scheme;
+- When an instance advertises `tls_identity`, the server certificate must match it; the local `authz` always applies;
+- Each expected identity gets its own connection pool, so a connection verified for identity A is never reused for a request expecting identity B;
+- Without discovery, use `httpclient.NewHTTPClient(httpclient.WithMTLS(src, authz))`, which refuses `http://` requests.
 
 ## Comparison with gRPC Client
 

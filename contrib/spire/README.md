@@ -16,7 +16,7 @@ go get github.com/rushteam/beauty/contrib/spire@latest
 | 工作负载身份 | 对端是谁(SPIFFE ID) | `UnaryServerInterceptor` / `HTTPMiddleware` |
 | 终端用户 | 登录用户 JWT/token | 现有 `pkg/middleware/auth`(正交,不替换) |
 
-服务发现只给地址;**不要**把注册中心 metadata 当信任根。
+**不要**把注册中心 metadata 当信任根:走 `MTLSSource` 时,注册中心声明的身份只用于收紧校验。
 
 ## 前置
 
@@ -24,6 +24,28 @@ go get github.com/rushteam/beauty/contrib/spire@latest
 2. 环境变量 `SPIFFE_ENDPOINT_SOCKET`(如 `unix:///tmp/spire-agent/public/api.sock`),或 `spire.WithAddr(...)`
 
 ## 用法
+
+### 接入核心 mTLS(推荐)
+
+`source.MTLSSource()` 把 SVID 与 trust bundle 适配为核心 `mtls.Source`,直接用于核心各服务的 `WithMTLS`。
+服务端会把自己的 SPIFFE ID 写入注册 metadata(`tls_identity`),客户端据此校验连到的实例身份;
+对端证书只用其 SPIFFE ID 所属信任域的 bundle 校验,SPIRE 下发的联邦信任域开箱可用,
+联邦域的 CA 也无法冒充本域身份。
+
+```go
+src := source.MTLSSource()
+authz := mtls.AuthorizeMemberOf("example.org")
+
+beauty.WithGrpcServer(":9090", register, grpcserver.WithMTLS(src, authz))
+beauty.WithWebServer(":8443", mux, webserver.WithMTLS(src, authz))
+
+conn, _ := grpcclient.Dial("etcd://127.0.0.1:2379/my.svc", grpcclient.WithMTLS(src, authz))
+httpc := resty.NewServiceDiscoveryHTTPClient(reg, "my-http-svc", resty.WithHTTPMTLS(src, authz))
+```
+
+下面的 `UnaryServerInterceptor` / `HTTPMiddleware` 同样适用于这条路径。
+
+### go-spiffe 原生凭证
 
 ```go
 source, err := spire.Connect(ctx) // 或 spire.WithAddr("unix:///run/spire/agent.sock")

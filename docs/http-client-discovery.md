@@ -229,6 +229,22 @@ defer cli.Stop() // 停止后台 goroutine(幂等)
 | `WithHTTPMaxRetries` | 额外重试次数 | 1 |
 | `WithHTTPRetryDelay` | 指数退避 base | 1s |
 | `WithHTTPRetryOnDifferentNode` | 重试是否换节点 | true |
+| `WithHTTPMTLS` | 双向 TLS,强制 https 并校验实例声明的身份 | 无(按实例 scheme) |
+
+## 双向 TLS(mTLS)
+
+服务端用 `webserver.WithMTLS(src, authz)`,客户端用 `WithHTTPMTLS(src, authz)`,两端共用同一个
+`mtls.Source`(如 `mtls.NewFileSource` 或 `contrib/spire` 的 `source.MTLSSource()`):
+
+```go
+cli := httpclient.NewServiceDiscoveryHTTPClient(discovery, "order-svc",
+    httpclient.WithHTTPMTLS(src, mtls.AuthorizeMemberOf("prod.example.com")))
+```
+
+- 始终走 https,实例没有声明 scheme 时也不会退回明文;
+- 实例声明了 `tls_identity` 时,要求服务端证书身份与之一致,本地 `authz` 始终生效;
+- 不同期望身份使用独立的连接池,按身份 A 校验过的连接不会被期望身份 B 的请求复用;
+- 不走服务发现时用 `httpclient.NewHTTPClient(httpclient.WithMTLS(src, authz))`,它拒绝 `http://` 请求。
 
 ## 与 gRPC 客户端的对照
 

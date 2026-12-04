@@ -219,9 +219,15 @@ conn, err := grpcclient.Dial("etcd://127.0.0.1:2379/helloworld.Greeter",
   要求更精确的匹配；声明格式非法时拒绝连接。注册中心无法让客户端接受 `authz` 之外的身份，也无法降级到明文。
 - **方法级鉴权。** `grpcserver.WithPeerAuthorizer(fn)` 按方法判定对端证书，拒绝时返回不含细节的
   `PermissionDenied`；业务里可用 `grpcserver.PeerID(ctx)` 取调用方身份。注意 `fn` 也会收到健康检查方法。
+- **HTTP 同样适用。** `webserver.WithMTLS` 会额外声明 `scheme=https`；服务发现 HTTP 客户端用
+  `resty.WithHTTPMTLS(src, authz)`，它强制走 https（实例没有声明时也不会退回明文），并按实例声明的身份校验。
+  不同期望身份使用独立的连接池，按身份 A 校验过的连接不会被期望身份 B 的请求复用。
+- **Kubernetes。** 在 Service 上加 `tls_mode` / `tls_identity` 注解即可声明，注册中心会映射到同名 metadata。
+  不加注解时只有本地 `authz` 生效。
+- **SPIRE 与联邦信任域。** `contrib/spire` 的 `source.MTLSSource()` 返回同样的 `mtls.Source`。
+  证书来源实现 `mtls.TrustDomainSource` 时，对端证书只用其 SPIFFE ID 所属信任域的 CA 校验，联邦域的 CA 无法冒充本域身份。
 - **测试。** `pkg/security/mtls/mtlstest` 提供内存 CA，可一行签发带 SPIFFE ID 的证书。
-- **限制。** Kubernetes 注册中心从 Service 资源读 metadata，不会写入 `tls_identity`，
-  此时只有本地 `authz` 生效。证书已由服务网格（Istio、Linkerd sidecar）接管时，业务进程应继续用明文。
+- **服务网格。** 证书已由服务网格（Istio、Linkerd sidecar）接管时，业务进程应继续用明文。
 
 ## 实现原理
 

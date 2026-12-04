@@ -16,6 +16,7 @@ import (
 	"github.com/rushteam/beauty/pkg/governance/bannednodes"
 	governancecb "github.com/rushteam/beauty/pkg/governance/circuitbreaker"
 	governancerouter "github.com/rushteam/beauty/pkg/governance/router"
+	"github.com/rushteam/beauty/pkg/security/mtls"
 	"github.com/rushteam/beauty/pkg/service/discover"
 	"github.com/rushteam/beauty/pkg/store/loadbalance"
 	"github.com/rushteam/beauty/pkg/utils/selector"
@@ -64,6 +65,8 @@ type discoveryConfig struct {
 	// 服务治理:节点级熔断 + 路由过滤。默认 NoopBreaker/NoopRouter,零开销。
 	breaker governancecb.CircuitBreaker
 	router  governancerouter.ServiceRouter
+	// requireTLS 由 WithHTTPMTLS 设置:无论实例声明什么 scheme 都走 https,杜绝降级为明文。
+	requireTLS bool
 }
 
 // NewDiscoveryTransport 创建服务发现 RoundTripper。
@@ -227,8 +230,11 @@ func (t *discoveryTransport) buildReq(ctx context.Context, orig *http.Request, m
 	if node == nil {
 		return nil, fmt.Errorf("no suitable instance for service %s", t.serviceName)
 	}
-	curReq := orig.Clone(ctx)
+	curReq := orig.Clone(withAdvertisedIdentity(ctx, node.service.Metadata[mtls.MetaIdentity]))
 	curReq.URL.Scheme = node.scheme
+	if t.requireTLS {
+		curReq.URL.Scheme = "https"
+	}
 	curReq.URL.Host = node.service.Addr
 	curReq.Host = node.service.Addr
 	curReq.URL.Path = path
@@ -299,7 +305,7 @@ func (t *discoveryTransport) selectService(ctx context.Context, services []disco
 			return n, true
 		}, candidates)
 	default:
-		n := httpServiceNode{service: candidates[0], weight: 100, scheme: "http"}
+		n := toHTTPServiceNode(candidates[0])
 		return &n
 	}
 }

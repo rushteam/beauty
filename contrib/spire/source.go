@@ -3,13 +3,15 @@
 // (github.com/rushteam/beauty/contrib/spire)。
 //
 // 分层约定:
-//   - 传输:本包 → tls.Config / gRPC TransportCredentials → grpcserver.WithTLSConfig /
+//   - 传输(推荐):Source.MTLSSource() → 核心 mtls.Source → grpcserver.WithMTLS / grpcclient.WithMTLS /
+//     webserver.WithMTLS / resty.WithHTTPMTLS,服务端身份自动写入注册 metadata 供客户端校验;
+//   - 传输(go-spiffe 原生):本包 → tls.Config / gRPC TransportCredentials → grpcserver.WithTLSConfig /
 //     WithGrpcServerOptions / grpcclient.WithGRPCDialOptions / webserver.WithTLSConfig /
 //     resty.WithBaseTransport;
 //   - 工作负载身份(可选):UnaryServerInterceptor / HTTPMiddleware 从 peer 证书取 SPIFFE ID;
 //   - 终端用户身份:继续用 pkg/middleware/auth 的 JWT/token,与本包正交。
 //
-// 信任不来自服务发现 metadata;发现只给地址,本包只做密码学身份。
+// 信任不来自服务发现 metadata:走 MTLSSource 时,注册中心声明的身份只用于收紧校验,不能放宽本地策略。
 package spire
 
 import (

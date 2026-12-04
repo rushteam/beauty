@@ -34,6 +34,15 @@ mux.Handle("/mcp", mcp.HTTPHandler(srv)) // 需要授权见下文「授权(OAuth
 app := beauty.New(beauty.WithWebServer(":8080", mux))
 ```
 
+**多副本(无状态)**——默认的 Streamable HTTP 会话保存在进程内存中,多副本部署需要会话亲和。
+`WithStateless()` 让每个请求用临时会话处理,请求可以落到任意副本;代价是服务端发起的请求
+(sampling、elicitation)不可用,依赖客户端初始化参数的功能只能看到默认值。
+
+```go
+mux.Handle("/mcp", mcp.HTTPHandler(srv, mcp.WithStateless(), mcp.WithJSONResponse()))
+// 有状态时可用 mcp.WithSessionTimeout(30*time.Minute) 回收空闲会话
+```
+
 **本地工具(stdio)**——被 Claude Desktop 等拉起;`Service` 结构上满足 `beauty.Service`:
 
 ```go
@@ -88,6 +97,39 @@ mux.Handle("/mcp", mcp.RequireBearerToken(verify, &mcp.BearerTokenOptions{
 })(mcp.HTTPHandler(srv)))
 ```
 
+**一次挂好:`mcp.Resource`**——上面的元数据路径、401 里的元数据地址、scope 都从同一份配置推导。
+`Mount` 先校验配置(HTTPS、无凭据/查询/片段、scope 语法、必须有 verifier),再按 RFC 9728 把端点
+挂在 `/mcp`、元数据挂在 `/.well-known/oauth-protected-resource/mcp`:
+
+```go
+res := mcp.Resource{
+    URL:                  "https://api.example.com/mcp", // 也是 token 受众
+    AuthorizationServers: []string{"https://auth.example.com"},
+    Scopes:               []string{"mcp:access"},
+    Verifier:             verify,
+}
+if err := res.Mount(mux, mcp.HTTPHandler(srv), mcp.BrowserLanding(guide)); err != nil { ... }
+```
+
+`mcp.BrowserLanding(page)` 套在鉴权外层:用户在浏览器地址栏打开端点时看到 `page`(如安装说明),
+MCP 客户端仍收到 401 和发现信息。判定规则见 `mcp.IsBrowserNavigation`。
+
+**令牌内省**:授权服务签发不透明 token 时,用 `mcp.IntrospectionVerifier` 把任意内省后端
+(RFC 7662 HTTP 端点、内部 gRPC)适配成 verifier。它统一校验 active、subject、过期时间、
+issuer 和 audience,内省后端故障返回 500 且不把内部错误暴露给客户端:
+
+```go
+verify := mcp.IntrospectionVerifier(func(ctx context.Context, token string) (*mcp.Introspection, error) {
+    r, err := userRPC.Introspect(ctx, &pb.IntrospectRequest{Token: token})
+    if err != nil {
+        return nil, err
+    }
+    return &mcp.Introspection{Active: r.Active, Subject: r.Subject, Scopes: r.Scopes,
+        ExpiresAt: time.Unix(r.ExpiresAt, 0), Issuer: r.Issuer, Audience: []string{r.Audience}}, nil
+}, mcp.IntrospectionOptions{Issuer: "https://auth.example.com", Audience: res.URL,
+    OnError: func(ctx context.Context, err error) { slog.WarnContext(ctx, "introspection failed", "error", err) }})
+```
+
 **工具内细粒度授权**:`mcp.TokenInfoFrom(req)` 取调用者身份与 scope。
 
 ```go
@@ -127,8 +169,35 @@ sess, _ = mcp.DialHTTP(ctx, "my-agent", endpoint, mcp.WithHTTPClient(hc))
 `DialOption` 只开放这两项;需要 SDK 传输层的其它参数(重试次数、关闭独立 SSE 流等)时,
 自建 `StreamableClientTransport` 并用 `mcp.Connect` 连接。
 
+## 请求日志
+
+`mcp.LoggingMiddleware(logger)` 是 SDK 接收中间件,每个请求记一条 `mcp request`:方法、目标
+(工具名 / 资源 URI / 提示名)、耗时、调用者和错误。不记录参数和结果。
+
+```go
+srv.AddReceivingMiddleware(mcp.LoggingMiddleware(slog.Default()))
+```
+
+## Skills
+
+通过 Skills 扩展(SEP-2640)发布 Skill 目录见 [`contrib/mcpskills`](../mcpskills);
+扩展能力须在创建 server 时声明:`mcp.NewServer(name, version, mcpskills.Enable())`。
+
+## 测试:`mcptest`
+
+`mcptest.Connect` 用 httptest 承载任意 handler,经真实 Streamable HTTP 建立会话,测试结束自动关闭:
+
+```go
+session := mcptest.Connect(t, mux, mcptest.WithPath("/mcp"), mcptest.WithBearer("valid"))
+res, err := session.CallTool(t.Context(), &sdk.CallToolParams{Name: "whoami"})
+```
+
+`WithClient` 传入已注册扩展方法的 client,`WithSessionOptions` 固定协商参数。
+
 ## 边界
 
 工具/资源的业务逻辑、token 如何校验、授权服务器、具体 schema 都是 policy;
-本包只做"协议 + 注册 + 传输 + 授权接线 + beauty 挂载"。单测用 SDK 的 InMemory 传输 + httptest 做端到端
-(注册/列举/调用 + struct→schema 反射 + 401/403/元数据/客户端 OAuth 重试/工具内取身份),`-race` 通过。
+本包只做"协议 + 注册 + 传输 + 授权接线 + beauty 挂载"。`Resource` 只按 MCP 规范推导路径和校验格式,
+`IntrospectionVerifier` 只做规范要求的通用检查,内省后端由使用方提供。单测用 SDK 的 InMemory 传输 +
+httptest 做端到端(注册/列举/调用 + struct→schema 反射 + 401/403/元数据/客户端 OAuth 重试/工具内取身份 +
+受保护资源挂载/内省/无状态/浏览器分流/日志),`-race` 通过。

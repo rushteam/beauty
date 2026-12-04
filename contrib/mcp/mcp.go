@@ -5,14 +5,20 @@
 // (AddTool[In,Out]),协议/传输/会话都跟随官方演进。不 import beauty 核心。
 //
 // 文件划分:
-//   - mcp.go    基础类型、server 创建与工具注册;
-//   - server.go 部署:HTTPHandler(Streamable HTTP,挂 beauty.WithWebServer)、
+//   - mcp.go        基础类型、server 创建与工具注册;
+//   - server.go     部署:HTTPHandler(Streamable HTTP,挂 beauty.WithWebServer,可选无状态)、
 //     NewStdioService(stdio,结构上满足 beauty.Service);
-//   - client.go 客户端:DialHTTP / DialCommand / Connect;
-//   - auth.go   授权(MCP Authorization,OAuth 2.1 资源服务器侧)接线。
+//   - client.go     客户端:DialHTTP / DialCommand / Connect;
+//   - auth.go       授权(MCP Authorization,OAuth 2.1 资源服务器侧)接线;
+//   - resource.go   受保护资源:校验配置、推导 RFC 9728 元数据路径、一次挂好端点与元数据;
+//   - introspect.go 令牌内省校验器(RFC 7662 语义,内省后端可插拔);
+//   - browser.go    浏览器直接打开端点时转给说明页,MCP 客户端请求不受影响;
+//   - logging.go    请求日志中间件;
+//   - mcptest/      测试辅助:经 httptest 建立带 Bearer token 的 MCP 会话。
 //
 // 想复用 beauty 核心 pkg/middleware/auth 的 Authenticator/Authorizer(与普通 HTTP 接口
 // 同一套用户与权限模型)时,用胶水模块 contrib/mcpauth,本包保持不依赖核心。
+// 通过 Skills 扩展(SEP-2640)发布 Skill 目录用 contrib/mcpskills。
 //
 // 边界(机制而非策略):工具的业务逻辑、token 如何校验(JWT/introspection)、授权服务器、
 // 具体 schema 都由使用方定;本包只做"协议 + 注册 + 传输 + 授权接线 + beauty 挂载"。
@@ -32,11 +38,23 @@ type (
 	TextContent     = sdk.TextContent
 	ClientSession   = sdk.ClientSession
 	Transport       = sdk.Transport
+	ServerOptions   = sdk.ServerOptions
 )
 
+// ServerOption 调整 NewServer 使用的 SDK ServerOptions(能力声明、日志、分页等)。
+type ServerOption func(*ServerOptions)
+
 // NewServer 创建一个 MCP server(name/version 会在 initialize 握手里报给客户端)。
-func NewServer(name, version string) *Server {
-	return sdk.NewServer(&sdk.Implementation{Name: name, Version: version}, nil)
+// 扩展的能力声明须在创建时给出,如 contrib/mcpskills.Enable()。
+func NewServer(name, version string, opts ...ServerOption) *Server {
+	var o *ServerOptions
+	if len(opts) > 0 {
+		o = &ServerOptions{}
+		for _, opt := range opts {
+			opt(o)
+		}
+	}
+	return sdk.NewServer(&sdk.Implementation{Name: name, Version: version}, o)
 }
 
 // AddTool 注册一个类型安全的工具:In/Out 是 Go 结构体,SDK 自动按其字段(json/jsonschema 标签)

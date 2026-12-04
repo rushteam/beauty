@@ -27,6 +27,7 @@ type dialConfig struct {
 	labelFilter  *ServiceLabelFilter
 	grpcOpts     []grpc.DialOption
 	timeout      time.Duration
+	callTimeout  time.Duration
 	loadBalancer string
 
 	// 地域过滤
@@ -77,6 +78,23 @@ func WithGRPCDialOptions(opts ...grpc.DialOption) DialOption {
 func WithTimeout(timeout time.Duration) DialOption {
 	return func(c *dialConfig) {
 		c.timeout = timeout
+	}
+}
+
+// WithCallTimeout 为每次一元调用设置截止时间（调用方 ctx 的截止时间更早时以其为准）。
+// 超时返回 gRPC 原生的 codes.DeadlineExceeded，便于按状态码判断是否可重试；
+// 需要统计、慢调用告警时改用 pkg/middleware/timeout 的拦截器。
+func WithCallTimeout(d time.Duration) DialOption {
+	return func(c *dialConfig) {
+		c.callTimeout = d
+	}
+}
+
+func callTimeoutInterceptor(d time.Duration) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		ctx, cancel := context.WithTimeout(ctx, d)
+		defer cancel()
+		return invoker(ctx, method, req, reply, cc, opts...)
 	}
 }
 
@@ -142,6 +160,9 @@ func DialContext(ctx context.Context, target string, opts ...DialOption) (*grpc.
 	}
 	for _, opt := range opts {
 		opt(cfg)
+	}
+	if cfg.callTimeout > 0 {
+		cfg.grpcOpts = append(cfg.grpcOpts, grpc.WithChainUnaryInterceptor(callTimeoutInterceptor(cfg.callTimeout)))
 	}
 
 	// 直连模式：target 就是 addr

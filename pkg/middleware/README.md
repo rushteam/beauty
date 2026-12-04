@@ -82,6 +82,19 @@ mux.Handle("/api/", g.Middleware()(api))
 
 完整示例见 `examples/botguard`。
 
+### ✍️ gRPC 请求签名 (`grpcsign/`)
+内网服务间一元调用的 HMAC-SHA256 签名:客户端拦截器签名,服务端拦截器验签并用 `kvstore.SetNX` 拒绝重放。
+签名覆盖签名域、方法名、时间戳、nonce 和请求的确定性 protobuf 编码,篡改请求或跨服务挪用都会失败。
+
+```go
+import "github.com/rushteam/beauty/pkg/middleware/grpcsign"
+
+signer, err := grpcsign.New(key, grpcsign.WithDomain("projectinfo.ProjectInfo"))
+conn, err := grpcclient.DialContext(ctx, target,
+    grpcclient.WithGRPCDialOptions(grpc.WithChainUnaryInterceptor(signer.UnaryClientInterceptor())))
+srv := grpc.NewServer(grpc.ChainUnaryInterceptor(signer.UnaryServerInterceptor(store)))
+```
+
 ### ⏱️ 超时控制中间件 (`timeout/`)
 请求超时保护和慢请求监控：
 - **灵活超时配置**：可配置超时时间和慢请求阈值

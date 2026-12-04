@@ -53,6 +53,13 @@ func WithIdleTimeout(d time.Duration) Option {
 	}
 }
 
+// WithReadHeaderTimeout 限制读取请求头的时间,防范 slow-loris;不影响请求体和长连接/SSE 响应。
+func WithReadHeaderTimeout(d time.Duration) Option {
+	return func(s *Server) {
+		s.readHeaderTimeout = d
+	}
+}
+
 // WithVersion 将服务版本写入 metadata，注册到注册中心后可见，灰度发布时可用于流量路由。
 func WithVersion(version string) Option {
 	return func(s *Server) {
@@ -138,6 +145,7 @@ func New(addr string, mux http.Handler, opts ...Option) *Server {
 	s.Server.Addr = addr
 	s.Server.Handler = otelhttp.NewHandler(handler, s.name)
 	s.Server.ReadTimeout = s.readTimeout
+	s.Server.ReadHeaderTimeout = s.readHeaderTimeout
 	s.Server.WriteTimeout = s.writeTimeout
 	s.Server.IdleTimeout = s.idleTimeout
 
@@ -145,15 +153,16 @@ func New(addr string, mux http.Handler, opts ...Option) *Server {
 }
 
 type Server struct {
-	id              string
-	name            string
-	metadata        map[string]string
-	middlewares     []func(http.Handler) http.Handler
-	ready           chan struct{}
-	shutdownTimeout time.Duration
-	readTimeout     time.Duration
-	writeTimeout    time.Duration
-	idleTimeout     time.Duration
+	id                string
+	name              string
+	metadata          map[string]string
+	middlewares       []func(http.Handler) http.Handler
+	ready             chan struct{}
+	shutdownTimeout   time.Duration
+	readTimeout       time.Duration
+	readHeaderTimeout time.Duration
+	writeTimeout      time.Duration
+	idleTimeout       time.Duration
 
 	*http.Server
 }

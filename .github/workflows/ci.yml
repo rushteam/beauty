@@ -9,6 +9,29 @@ permissions:
   contents: read
 
 jobs:
+  large-files:
+    name: large files
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: HEAD 文件树
+        run: bash scripts/check-large-files.sh
+      - name: 本次引入的提交(含提交后又删除的文件)
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            range="HEAD^1..HEAD"
+          elif git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            range="${BEFORE}..HEAD"
+          else
+            echo "没有可用的基准提交，跳过"; exit 0
+          fi
+          bash scripts/check-large-files.sh "$range"
+
   core:
     name: core
     runs-on: ubuntu-latest

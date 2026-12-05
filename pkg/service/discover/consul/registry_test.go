@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/consul/api"
+	"github.com/rushteam/beauty/pkg/security/mtls"
 	"github.com/rushteam/beauty/pkg/service/discover"
 )
 
@@ -23,6 +25,7 @@ type fakeAgent struct {
 	registers   int
 	passes      int
 	deregisters int
+	lastReg     api.AgentServiceRegistration
 
 	index   uint64
 	entries []*api.ServiceEntry
@@ -51,6 +54,7 @@ func (a *fakeAgent) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		a.mu.Lock()
 		a.services[reg.ID] = true
 		a.registers++
+		a.lastReg = reg
 		a.mu.Unlock()
 	case strings.HasPrefix(p, "/v1/agent/check/update/service:"):
 		id := strings.TrimPrefix(p, "/v1/agent/check/update/service:")
@@ -135,6 +139,42 @@ func (testService) Name() string                { return "payment" }
 func (testService) Kind() string                { return "grpc" }
 func (testService) Addr() string                { return "10.0.0.1:8080" }
 func (testService) Metadata() map[string]string { return nil }
+
+type tlsService struct{ testService }
+
+func (tlsService) Metadata() map[string]string { return map[string]string{mtls.MetaMode: mtls.ModeTLS} }
+
+// Higress 按 consulServiceTag 过滤服务、按 meta["protocol"] 选择转发协议。
+func TestRegister_TagsAndGatewayProtocol(t *testing.T) {
+	a, r := newFakeAgent(t)
+	r.c.Tags = []string{"beauty", "prod"}
+
+	stop, err := r.Register(context.Background(), tlsService{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+
+	a.mu.Lock()
+	reg := a.lastReg
+	a.mu.Unlock()
+	if !slices.Equal(reg.Tags, []string{"beauty", "prod"}) {
+		t.Fatalf("tags = %v", reg.Tags)
+	}
+	if reg.Meta[discover.MetaProtocol] != "GRPCS" || reg.Meta["kind"] != "grpc" {
+		t.Fatalf("TLS gRPC instance should register protocol=GRPCS, meta=%v", reg.Meta)
+	}
+}
+
+func TestNewFromURL_Tags(t *testing.T) {
+	r, err := NewFromURL(url.URL{Scheme: "consul", Host: "127.0.0.1:8500", RawQuery: "tag=beauty&tag=prod&datacenter=dc1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(r.c.Tags, []string{"beauty", "prod"}) || r.c.Datacenter != "dc1" {
+		t.Fatalf("config = %+v", r.c)
+	}
+}
 
 // agent 丢失本地注册（重启 / 心跳中断超过 DeregisterCriticalServiceAfter）后应自动重新注册；
 // 注销后心跳不得再把实例注册回去。

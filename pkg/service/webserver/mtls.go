@@ -31,6 +31,15 @@ func WithMTLS(src mtls.Source, authz mtls.Authorizer) Option {
 	}
 }
 
+// markTLS 在注册 metadata 中声明 scheme=https 与单向 TLS，服务发现 HTTP 客户端据此改用 https，
+// 注册中心据此向网关登记 HTTPS；不降级 WithMTLS 已写入的 mtls。
+func (s *Server) markTLS() {
+	s.metadata["scheme"] = "https"
+	if s.metadata[mtls.MetaMode] != mtls.ModeMTLS {
+		s.metadata[mtls.MetaMode] = mtls.ModeTLS
+	}
+}
+
 // PeerCertificate 返回请求对端（客户端）的叶子证书；非 TLS 请求或对端未出示证书时返回 false。
 func PeerCertificate(r *http.Request) (*x509.Certificate, bool) {
 	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {

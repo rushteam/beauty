@@ -14,6 +14,11 @@ type Config struct {
 	Partition  string `mapstructure:"partition" schema:"partition"`
 	Datacenter string `mapstructure:"datacenter" schema:"datacenter"`
 
+	// Tags 注册实例时附带的 Consul tag,只作用于注册,不过滤 Find/Watch。
+	// Higress McpBridge 配置了 consulServiceTag 时,只发现带该 tag 的服务。
+	// URL 方式使用：consul://host?tag=beauty&tag=prod
+	Tags []string `mapstructure:"tags" schema:"tag"`
+
 	// Codec 自定义过滤策略，用于兼容其他框架的服务实例。
 	// 为 nil 时使用 beauty 原生格式（仅接受 kind="grpc"）。
 	Codec discover.Codec `mapstructure:"-" schema:"-"`

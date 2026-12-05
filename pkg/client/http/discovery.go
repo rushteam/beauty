@@ -46,7 +46,7 @@ func toHTTPServiceNodes(services []discover.ServiceInfo) []httpServiceNode {
 	return nodes
 }
 
-// toHTTPServiceNode 从 Metadata 解析权重(默认 100)与 scheme(默认 http;实例声明 mTLS 时默认 https)。
+// toHTTPServiceNode 从 Metadata 解析权重(默认 100)与 scheme(默认 http;实例声明 TLS / mTLS 时默认 https)。
 func toHTTPServiceNode(s discover.ServiceInfo) httpServiceNode {
 	w := 100
 	if v, ok := s.Metadata["weight"]; ok {
@@ -55,7 +55,8 @@ func toHTTPServiceNode(s discover.ServiceInfo) httpServiceNode {
 		}
 	}
 	scheme := "http"
-	if s.Metadata[mtls.MetaMode] == mtls.ModeMTLS {
+	switch s.Metadata[mtls.MetaMode] {
+	case mtls.ModeTLS, mtls.ModeMTLS:
 		scheme = "https"
 	}
 	if v, ok := s.Metadata["scheme"]; ok && v != "" {

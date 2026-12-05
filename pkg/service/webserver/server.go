@@ -78,6 +78,7 @@ func WithTLS(certFile, keyFile string) Option {
 			s.Server.TLSConfig = &tls.Config{}
 		}
 		s.Server.TLSConfig.Certificates = append(s.Server.TLSConfig.Certificates, cert)
+		s.markTLS()
 	}
 }
 
@@ -85,6 +86,9 @@ func WithTLS(certFile, keyFile string) Option {
 func WithTLSConfig(cfg *tls.Config) Option {
 	return func(s *Server) {
 		s.Server.TLSConfig = cfg
+		if cfg != nil {
+			s.markTLS()
+		}
 	}
 }
 

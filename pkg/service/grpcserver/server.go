@@ -112,6 +112,7 @@ func WithTLS(certFile, keyFile string) Option {
 		}
 		creds := credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{cert}})
 		s.grpcOpts = append(s.grpcOpts, grpc.Creds(creds))
+		s.markTLS()
 	}
 }
 
@@ -119,6 +120,7 @@ func WithTLS(certFile, keyFile string) Option {
 func WithTLSConfig(cfg *tls.Config) Option {
 	return func(s *Server) {
 		s.grpcOpts = append(s.grpcOpts, grpc.Creds(credentials.NewTLS(cfg)))
+		s.markTLS()
 	}
 }
 

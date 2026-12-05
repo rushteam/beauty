@@ -83,16 +83,16 @@ func (r *Registry) Register(ctx context.Context, info discover.Service) (context
 	}
 
 	// 构建注册元数据：copy 一份避免修改调用方原始 map，并自动注入网关兼容字段。
-	// "protocol" 字段使 Higress 等云原生网关能自动识别后端协议（HTTP/GRPC/HTTPS/GRPCS），
-	// 无需额外配置 higress.io/backend-protocol 注解。
-	// 用户可通过 WithServiceMetadata 显式设置 "protocol" 来覆盖自动推断。
+	// "protocol" 字段供 Higress 等云原生网关识别后端协议（HTTP/GRPC/HTTPS/GRPCS，
+	// 见 higress registry/nacos/v2/watcher.go generateServiceEntry）。
+	// 服务端可通过 WithMetadata 显式设置 "protocol" 来覆盖自动推断。
 	meta := make(map[string]string)
 	maps.Copy(meta, info.Metadata())
 	if _, ok := meta["kind"]; !ok {
 		meta["kind"] = info.Kind()
 	}
-	if _, ok := meta["protocol"]; !ok {
-		meta["protocol"] = kindToProtocol(info.Kind())
+	if _, ok := meta[discover.MetaProtocol]; !ok {
+		meta[discover.MetaProtocol] = discover.GatewayProtocol(info.Kind(), meta)
 	}
 
 	if _, err := registerClient.RegisterInstance(vo.RegisterInstanceParam{
@@ -255,20 +255,4 @@ func (r *Registry) filterInstances(services []model.Instance) []discover.Service
 		return ss[i].Name < ss[j].Name
 	})
 	return ss
-}
-
-// kindToProtocol 将 beauty 的 kind 映射为云原生网关识别的后端协议字符串。
-// Higress 通过 Nacos 实例 metadata["protocol"] 判断转发协议
-// (参见 higress registry/nacos/v2/watcher.go generateServiceEntry)。
-func kindToProtocol(kind string) string {
-	switch kind {
-	case "grpc":
-		return "GRPC"
-	case "grpcs":
-		return "GRPCS"
-	case "https":
-		return "HTTPS"
-	default:
-		return "HTTP"
-	}
 }

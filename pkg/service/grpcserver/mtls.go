@@ -34,6 +34,15 @@ func WithMTLS(src mtls.Source, authz mtls.Authorizer) Option {
 	}
 }
 
+// markTLS 在注册 metadata 中声明单向 TLS，注册中心据此向网关登记 GRPCS；
+// 不降级 WithMTLS 已写入的 mtls。直接用 WithGrpcServerOptions(grpc.Creds(...)) 时无法感知，
+// 需自行通过 WithMetadata 设置 mtls.MetaMode 或 "protocol"。
+func (s *Server) markTLS() {
+	if s.metadata[mtls.MetaMode] != mtls.ModeMTLS {
+		s.metadata[mtls.MetaMode] = mtls.ModeTLS
+	}
+}
+
 // PeerCertificate 返回当前请求对端（客户端）的叶子证书；非 TLS 连接或对端未出示证书时返回 false。
 func PeerCertificate(ctx context.Context) (*x509.Certificate, bool) {
 	p, ok := peer.FromContext(ctx)

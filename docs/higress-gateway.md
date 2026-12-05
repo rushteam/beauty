@@ -25,6 +25,25 @@ beauty 微服务集群的统一流量入口，实现自动服务发现、协议�
 
 ---
 
+## 注册中心兼容性
+
+Higress 通过 McpBridge 对接注册中心，支持的类型为 nacos / nacos2 / nacos3 / zookeeper / consul / eureka / static / dns。
+对应到 beauty 的服务发现后端：
+
+| beauty 后端 | Higress 能否发现 | 方式 |
+|---|---|---|
+| Nacos | 能 | McpBridge `type: nacos2`，读取实例 metadata `protocol` |
+| Consul | 能 | McpBridge `type: consul`，读取服务 meta `protocol`，见 [Consul 场景](#consul-场景) |
+| K8s | 能，无需 McpBridge | beauty 的 k8s 后端本身读原生 Service，Ingress 直接指向 K8s Service；协议用 Service 端口名（如 `grpc-xxx`）或 `higress.io/backend-protocol` 注解指定 |
+| etcd | 不能 | Higress 没有 etcd 注册中心类型 |
+| 北极星 | 不能 | Higress 没有北极星注册中心类型 |
+| 任意 | static / dns | 地址写死在 McpBridge 中，不感知实例上下线与 metadata，协议用 McpBridge 的 `protocol` 字段指定 |
+
+使用 etcd / 北极星的服务可以同时注册到 Nacos 供 Higress 发现：`beauty.WithRegistry` 可调用多次，
+内部调用仍走原注册中心。
+
+---
+
 ## 工作原理
 
 ```
@@ -75,7 +94,7 @@ func main() {
         beauty.WithGrpcServer(":9001", func(s *grpc.Server) {
             // 注册你的 gRPC 服务
         },
-            beauty.WithServiceName("user-svc"),
+            grpcserver.WithServiceName("user-svc"),
         ),
     )
     app.Start(context.Background())
@@ -201,6 +220,10 @@ spec:
             name: default
 ```
 
+> **同一个服务名不要同时注册 HTTP 和 gRPC 实例。** Higress 为每个服务只生成一个端口，
+> 协议取第一个实例的 `protocol`，混用会导致部分请求用错协议。默认服务名 `http-server` /
+> `grpc-server` 本身不同，自定义 `WithServiceName` 时注意区分（如 `user-api` / `user-rpc`）。
+
 ---
 
 ## 版本路由 / 灰度发布
@@ -209,14 +232,12 @@ spec:
 
 ```go
 beauty.WithGrpcServer(":9001", registerFn,
-    beauty.WithServiceName("user-svc"),
-    beauty.WithServiceMetadata(map[string]string{
-        "version": "v2",
-    }),
+    grpcserver.WithServiceName("user-svc"),
+    grpcserver.WithVersion("v2"),
 )
 ```
 
-Nacos 中实例 metadata 为 `{"protocol":"GRPC","version":"v2"}`。
+Nacos 中实例 metadata 为 `{"kind":"grpc","protocol":"GRPC","version":"v2"}`。
 
 在 Higress 中配合标签路由插件，可以按 header / cookie 中的版本标识将流量导向对应
 版本的实例，实现灰度发布。具体配置参见
@@ -253,12 +274,75 @@ spec:
     domain: 127.0.0.1
     port: 8500
     consulDatacenter: dc1
+    # 可选：只发现带该 tag 的服务。配置后 beauty 注册时必须带上同名 tag，否则一个服务都发现不了
     consulServiceTag: beauty
 ```
 
-Ingress destination 格式：`service-name.service-source-name.consul`
+beauty 侧通过 `consul.Config.Tags` 给注册的实例打 tag（只作用于注册，不影响 beauty 自己的 Find/Watch）：
 
-beauty 服务注册到 Consul 时同样自动注入 `protocol` 元数据。
+```go
+registry := consul.NewRegistry(&consul.Config{
+    Addr:       "127.0.0.1:8500",
+    Datacenter: "dc1",
+    Tags:       []string{"beauty"},
+})
+// 或 URL 方式：consul://127.0.0.1:8500?datacenter=dc1&tag=beauty
+```
+
+Ingress destination 格式：`服务名.数据中心.consul`（下划线替换为连字符），例如 `user-svc.dc1.consul`。
+
+beauty 服务注册到 Consul 时同样自动注入 `protocol` 元数据。Higress 只发现健康检查为 passing 的实例，
+beauty 注册后会立即上报一次 TTL passing，无需等待首次心跳。
+
+---
+
+## TLS / mTLS 后端
+
+以下根据 Higress 源码（`pkg/ingress/kube/annotations/upstreamtls.go`、`registry/*/watcher.go`）整理，
+mTLS 部分尚未在真实集群端到端验证。
+
+### 单向 TLS
+
+服务端使用 `WithTLS` / `WithTLSConfig` / `WithMTLS` 时，beauty 注册的 metadata 会带上 `tls_mode`，
+`protocol` 自动登记为 `GRPCS` / `HTTPS`。但对 Nacos / Consul 发现的服务，Higress **不会**仅凭
+`protocol` 发起 TLS（只有 static / dns 类型会自动生成 TLS 配置），仍需在 Ingress 上声明：
+
+```yaml
+metadata:
+  annotations:
+    higress.io/destination: user-svc.DEFAULT-GROUP.public.nacos
+    higress.io/backend-protocol: "GRPCS"   # HTTP 服务用 "HTTPS"
+```
+
+直接用 `grpcserver.WithGrpcServerOptions(grpc.Creds(...))` 配置证书时 beauty 无法感知，
+需要自行 `grpcserver.WithMetadata(map[string]string{"protocol": "GRPCS"})`。
+
+### 双向 TLS（mTLS）
+
+服务端用 `WithMTLS` 要求客户端证书时，Higress 也必须出示由同一信任根签发的证书：
+
+1. 为 Higress 签发客户端证书，URI SAN 写 SPIFFE ID（如 `spiffe://prod.example.com/gateway/higress`），
+   放进 Ingress 所在命名空间的 Secret，包含 `tls.crt`、`tls.key`、`ca.crt`（用于校验后端证书）。
+2. Ingress 上声明后端协议和客户端证书：
+
+```yaml
+metadata:
+  annotations:
+    higress.io/destination: user-svc.DEFAULT-GROUP.public.nacos
+    higress.io/backend-protocol: "GRPCS"
+    higress.io/proxy-ssl-secret: "higress-system/higress-client-mtls"
+    higress.io/proxy-ssl-verify: "on"
+```
+
+3. 服务端的 `Authorizer` 要放行 Higress 的身份。`mtls.AuthorizeMemberOf("prod.example.com")`
+   放行整个信任域；只想放行网关时用 `mtls.AuthorizeID(mtls.MustParseID("spiffe://prod.example.com/gateway/higress"))`。
+
+注意事项：
+
+- Higress 校验后端证书时只校验证书链，不比对 SAN，因此 beauty 只带 SPIFFE ID、不带 DNS 名的服务端证书可以通过校验。
+  `proxy-ssl-name` 配合 `proxy-ssl-server-name: "on"` 只用于设置 SNI，beauty 服务端不依赖 SNI。
+- 客户端证书需要定期轮换，可用 cert-manager 等工具签发到上述 Secret。
+- 服务端开启 mTLS 后，不出示证书的调用方（包括 HTTP 健康探针）会在握手阶段被拒绝。
 
 ---
 
@@ -270,8 +354,10 @@ beauty 服务注册到 Consul 时同样自动注入 `protocol` 元数据。
 （此功能在 v0.7.4+ 加入）。升级 beauty 或手动设置：
 
 ```go
-beauty.WithServiceMetadata(map[string]string{"protocol": "GRPC"})
+grpcserver.WithMetadata(map[string]string{"protocol": "GRPC"})
 ```
+
+如果服务开启了 TLS，还要在 Ingress 上加 `higress.io/backend-protocol: "GRPCS"`，见 [TLS / mTLS 后端](#tls--mtls-后端)。
 
 ### Q: 能否让 Higress 自动为每个 Nacos 服务生成路由？
 

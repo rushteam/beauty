@@ -27,6 +27,25 @@ Together the two layers form a **dual line of defense**: the gateway blocks mali
 
 ---
 
+## Registry Compatibility
+
+Higress connects to registries through McpBridge and supports these types: nacos / nacos2 / nacos3 / zookeeper / consul / eureka / static / dns.
+Mapped to beauty's discovery backends:
+
+| beauty backend | Discoverable by Higress | How |
+|---|---|---|
+| Nacos | Yes | McpBridge `type: nacos2`, reads the instance metadata `protocol` |
+| Consul | Yes | McpBridge `type: consul`, reads the service meta `protocol`; see [Consul](#consul) |
+| K8s | Yes, no McpBridge needed | beauty's k8s backend reads native Services, so the Ingress points at the K8s Service directly; set the protocol via the Service port name (e.g. `grpc-xxx`) or the `higress.io/backend-protocol` annotation |
+| etcd | No | Higress has no etcd registry type |
+| Polaris | No | Higress has no Polaris registry type |
+| Any | static / dns | Addresses are hard-coded in McpBridge; instance changes and metadata are not tracked; set the protocol with the McpBridge `protocol` field |
+
+Services on etcd / Polaris can additionally register with Nacos for Higress: `beauty.WithRegistry` can be called
+multiple times, and internal calls keep using the original registry.
+
+---
+
 ## How It Works
 
 ```
@@ -77,7 +96,7 @@ func main() {
         beauty.WithGrpcServer(":9001", func(s *grpc.Server) {
             // register your gRPC services
         },
-            beauty.WithServiceName("user-svc"),
+            grpcserver.WithServiceName("user-svc"),
         ),
     )
     app.Start(context.Background())
@@ -203,6 +222,11 @@ spec:
             name: default
 ```
 
+> **Do not register HTTP and gRPC instances under the same service name.** Higress generates a single port per
+> service and takes the protocol from the first instance's `protocol`, so mixing them sends some requests with the
+> wrong protocol. The default names `http-server` / `grpc-server` already differ; keep them distinct when you set
+> `WithServiceName` yourself (e.g. `user-api` / `user-rpc`).
+
 ---
 
 ## Version Routing / Canary Release
@@ -211,14 +235,12 @@ Inject a version label through the beauty service's metadata:
 
 ```go
 beauty.WithGrpcServer(":9001", registerFn,
-    beauty.WithServiceName("user-svc"),
-    beauty.WithServiceMetadata(map[string]string{
-        "version": "v2",
-    }),
+    grpcserver.WithServiceName("user-svc"),
+    grpcserver.WithVersion("v2"),
 )
 ```
 
-The instance metadata in Nacos becomes `{"protocol":"GRPC","version":"v2"}`.
+The instance metadata in Nacos becomes `{"kind":"grpc","protocol":"GRPC","version":"v2"}`.
 
 Combined with the label-routing plugin in Higress, you can direct traffic to instances of the matching version
 based on a version identifier in a header / cookie, achieving a canary release. For configuration details see the
@@ -255,12 +277,84 @@ spec:
     domain: 127.0.0.1
     port: 8500
     consulDatacenter: dc1
+    # Optional: only discover services carrying this tag. If set, beauty must register with the same tag,
+    # otherwise no service is discovered at all.
     consulServiceTag: beauty
 ```
 
-Ingress destination format: `service-name.service-source-name.consul`
+On the beauty side, tag registered instances with `consul.Config.Tags` (registration only; beauty's own Find/Watch
+are not filtered):
 
-beauty services likewise automatically inject the `protocol` metadata when registering with Consul.
+```go
+registry := consul.NewRegistry(&consul.Config{
+    Addr:       "127.0.0.1:8500",
+    Datacenter: "dc1",
+    Tags:       []string{"beauty"},
+})
+// or via URL: consul://127.0.0.1:8500?datacenter=dc1&tag=beauty
+```
+
+Ingress destination format: `<service-name>.<datacenter>.consul` (underscores become hyphens), e.g. `user-svc.dc1.consul`.
+
+beauty services likewise automatically inject the `protocol` metadata when registering with Consul. Higress only
+discovers instances whose health checks are passing; beauty reports a TTL pass right after registering, so there is
+no wait for the first heartbeat.
+
+---
+
+## TLS / mTLS Backends
+
+The following is based on the Higress source (`pkg/ingress/kube/annotations/upstreamtls.go`, `registry/*/watcher.go`);
+the mTLS part has not yet been verified end to end on a real cluster.
+
+### One-way TLS
+
+When the server uses `WithTLS` / `WithTLSConfig` / `WithMTLS`, beauty adds `tls_mode` to the registered metadata
+and registers `protocol` as `GRPCS` / `HTTPS`. However, for services discovered through Nacos / Consul, Higress does
+**not** originate TLS based on `protocol` alone (only the static / dns types generate TLS settings automatically).
+You still need to declare it on the Ingress:
+
+```yaml
+metadata:
+  annotations:
+    higress.io/destination: user-svc.DEFAULT-GROUP.public.nacos
+    higress.io/backend-protocol: "GRPCS"   # use "HTTPS" for HTTP services
+```
+
+If you configure certificates directly with `grpcserver.WithGrpcServerOptions(grpc.Creds(...))`, beauty cannot detect
+it; set `grpcserver.WithMetadata(map[string]string{"protocol": "GRPCS"})` yourself.
+
+### Mutual TLS (mTLS)
+
+When the server requires client certificates via `WithMTLS`, Higress must also present a certificate issued by the
+same trust root:
+
+1. Issue a client certificate for Higress with a SPIFFE ID in its URI SAN (e.g.
+   `spiffe://prod.example.com/gateway/higress`), stored in a Secret in the Ingress namespace containing `tls.crt`,
+   `tls.key` and `ca.crt` (used to verify the backend certificate).
+2. Declare the backend protocol and client certificate on the Ingress:
+
+```yaml
+metadata:
+  annotations:
+    higress.io/destination: user-svc.DEFAULT-GROUP.public.nacos
+    higress.io/backend-protocol: "GRPCS"
+    higress.io/proxy-ssl-secret: "higress-system/higress-client-mtls"
+    higress.io/proxy-ssl-verify: "on"
+```
+
+3. The server's `Authorizer` must allow Higress's identity. `mtls.AuthorizeMemberOf("prod.example.com")` allows the
+   whole trust domain; to allow only the gateway use
+   `mtls.AuthorizeID(mtls.MustParseID("spiffe://prod.example.com/gateway/higress"))`.
+
+Notes:
+
+- Higress verifies only the backend certificate chain and does not match SANs, so beauty server certificates that
+  carry only a SPIFFE ID and no DNS name pass verification. `proxy-ssl-name` with `proxy-ssl-server-name: "on"` only
+  sets SNI, which beauty servers do not rely on.
+- Rotate the client certificate regularly, e.g. by having cert-manager issue it into that Secret.
+- Once mTLS is enabled on the server, callers that present no certificate (including HTTP health probes) are rejected
+  during the handshake.
 
 ---
 
@@ -272,8 +366,11 @@ Check whether the instance metadata in Nacos contains `protocol=GRPC`. If it doe
 (this feature was added in v0.7.4+). Upgrade beauty or set it manually:
 
 ```go
-beauty.WithServiceMetadata(map[string]string{"protocol": "GRPC"})
+grpcserver.WithMetadata(map[string]string{"protocol": "GRPC"})
 ```
+
+If the service has TLS enabled, also add `higress.io/backend-protocol: "GRPCS"` to the Ingress; see
+[TLS / mTLS Backends](#tls--mtls-backends).
 
 ### Q: Can Higress automatically generate a route for every Nacos service?
 

@@ -26,10 +26,12 @@ import (
 
 // 服务发现 metadata 约定的 key。只用字母、数字、下划线,兼容 Consul 等对 key 字符集的限制。
 const (
-	// MetaMode 标记实例的传输安全模式,启用 mTLS 时值为 ModeMTLS。
+	// MetaMode 标记实例的传输安全模式:单向 TLS 为 ModeTLS,双向 TLS 为 ModeMTLS,明文不写。
 	MetaMode = "tls_mode"
 	// MetaIdentity 是实例证书中的 SPIFFE ID,客户端据此收紧对该实例的身份校验。
 	MetaIdentity = "tls_identity"
+	// ModeTLS 是 MetaMode 的取值:服务端出示证书,不要求客户端证书。
+	ModeTLS = "tls"
 	// ModeMTLS 是 MetaMode 的取值:要求双向 TLS。
 	ModeMTLS = "mtls"
 )

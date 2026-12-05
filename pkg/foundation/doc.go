@@ -36,4 +36,5 @@
 //	xgo         — goroutine pool
 //	semaphore   — 信号量
 //	signals     — OS 信号处理
+//	procwatch   — 外部命令看门狗(卡死检测、超时原因、尾部输出、进程组终止)
 package foundation

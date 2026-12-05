@@ -2,19 +2,21 @@ package resty
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/rushteam/beauty/pkg/resilience/backoff"
+	"github.com/rushteam/beauty/pkg/security/egress"
 )
 
 // RetryableFunc 判断一次结果是否值得重试。resp 在网络错误时为 nil。
 type RetryableFunc func(req *http.Request, resp *http.Response, err error) bool
 
 // DefaultRetryable 是默认重试判定:只重试**幂等**方法(GET/HEAD/OPTIONS/TRACE/PUT/DELETE)——
-//   - 网络/传输错误(err != nil);
+//   - 网络/传输错误(err != nil),但出站策略拒绝(egress.ErrBlocked)不重试;
 //   - 响应 429 / 502 / 503 / 504。
 //
 // 非幂等方法(POST/PATCH 等)默认不重试(可能已在服务端产生副作用);要重试请自定义 RetryableFunc。
@@ -23,7 +25,7 @@ func DefaultRetryable(req *http.Request, resp *http.Response, err error) bool {
 		return false
 	}
 	if err != nil {
-		return true
+		return !errors.Is(err, egress.ErrBlocked)
 	}
 	switch resp.StatusCode {
 	case http.StatusTooManyRequests, http.StatusBadGateway,

@@ -125,7 +125,8 @@ func WithLogger(l *slog.Logger) Option {
 }
 
 // WithHTTPClient 设置 $http.send 使用的客户端(默认 pkg/client/http.NewHTTPClient(),带 OTel 传播)。
-// 可传入带服务发现 / 重试 / 熔断的客户端。
+// 可传入带服务发现 / 重试 / 熔断的客户端。脚本可请求任意 URL 时,用
+// resty.NewHTTPClient(resty.WithEgress(guard)) 禁止访问内网与云元数据(见 pkg/security/egress)。
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *config) { c.httpClient = hc }
 }

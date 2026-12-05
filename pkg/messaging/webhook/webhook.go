@@ -114,9 +114,25 @@ type Notifier struct {
 // Option 配置 Notifier。
 type Option func(*Notifier)
 
-// WithTimeout 设置单次请求超时，默认 10s。
+// WithTimeout 设置单次请求超时，默认 10s。只改超时，不会丢弃 WithHTTPClient 设置的传输层。
 func WithTimeout(d time.Duration) Option {
-	return func(n *Notifier) { n.client = &http.Client{Timeout: d} }
+	return func(n *Notifier) {
+		c := *n.client
+		c.Timeout = d
+		n.client = &c
+	}
+}
+
+// WithHTTPClient 替换发送请求的 http.Client；c 未设超时时沿用当前超时。端点 URL 由用户配置时，
+// 建议传入 egress.New().Client(0) 拒绝内网与云元数据地址，防御 SSRF。
+func WithHTTPClient(c *http.Client) Option {
+	return func(n *Notifier) {
+		cp := *c
+		if cp.Timeout == 0 {
+			cp.Timeout = n.client.Timeout
+		}
+		n.client = &cp
+	}
 }
 
 // WithRetries 设置失败重试次数（额外次数），默认 2。

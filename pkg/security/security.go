@@ -5,13 +5,15 @@
 //   - 随机串默认走 crypto/rand(令牌、验证码、盐都能用);Pseudorandom* 走 math/rand/v2,
 //     只用于非安全场景(文件名、展示用 id 等),换取速度;
 //   - Encrypt/Decrypt 用 AES-GCM + 随机 nonce,输出 base64(nonce||密文||tag),带完整性校验;
+//   - Keyring 是落库凭据用的多密钥版本:密文自带密钥 ID,支持无停机轮换(NeedsRewrap/Rewrap),
+//     aad 把密文绑定到归属与用途,防止密文被挪用到别的行;
 //   - 密码哈希用 bcrypt,注意 bcrypt 只取前 72 字节,超长密码会返回错误而不是静默截断;
 //   - JWT 只签/验 HMAC(HS256/HS512),解析时锁定算法,杜绝 alg 混淆(none / RS→HS)。
 //
 // 与 pkg/api/token 的分工:token 管"会话令牌全生命周期"(双 token、续签、黑名单);
 // 本包的 CreateJWT/ParseJWT 是不带策略的通用签发/校验(邮件链接、一次性票据等)。
 //
-// 所有函数无状态、并发安全。
+// 所有函数无状态、并发安全;Keyring 构造后不可变,同样并发安全。
 package security
 
 import (

@@ -8,6 +8,7 @@ import (
 
 	mwcb "github.com/rushteam/beauty/pkg/middleware/circuitbreaker"
 	"github.com/rushteam/beauty/pkg/resilience/backoff"
+	"github.com/rushteam/beauty/pkg/security/egress"
 )
 
 const defaultTimeout = 30 * time.Second
@@ -79,6 +80,13 @@ func WithBaseTransport(rt http.RoundTripper) ClientOption {
 	return func(c *clientConfig) {
 		c.base = rt
 	}
+}
+
+// WithEgress 用出站策略约束连接目标(防 SSRF),适合请求用户填写的 URL(回调、抓取、自定义上游)。
+// 等价于 WithBaseTransport(g.Transport()),两者互相覆盖,以后设置的为准;被拒绝时
+// errors.Is(err, egress.ErrBlocked),且不会被重试。
+func WithEgress(g *egress.Guard) ClientOption {
+	return func(c *clientConfig) { c.base = g.Transport() }
 }
 
 // WithOtelOption 透传 otelhttp 选项（如自定义 span name、filter 等）。

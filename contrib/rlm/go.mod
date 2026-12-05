@@ -2,7 +2,7 @@ module github.com/rushteam/beauty/contrib/rlm
 
 go 1.26.0
 
-toolchain go1.26.5
+toolchain go1.26.11
 
 require (
 	github.com/dop251/goja v0.0.0-20261116234614-2eded47d7035

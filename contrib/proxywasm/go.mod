@@ -2,7 +2,7 @@ module github.com/rushteam/beauty/contrib/proxywasm
 
 go 1.26.0
 
-toolchain go1.26.5
+toolchain go1.26.11
 
 require github.com/tetratelabs/wazero v1.12.0
 

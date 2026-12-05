@@ -2,7 +2,7 @@ module github.com/rushteam/beauty/contrib/mcp
 
 go 1.26.0
 
-toolchain go1.26.5
+toolchain go1.26.11
 
 require (
 	github.com/modelcontextprotocol/go-sdk v1.9.1-0.20261201105409-723d70e80d81

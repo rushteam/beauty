@@ -2,7 +2,7 @@ module github.com/rushteam/beauty/contrib/modbus
 
 go 1.26.0
 
-toolchain go1.26.5
+toolchain go1.26.11
 
 require (
 	github.com/grid-x/modbus v0.0.0-20260701064235-82e41c9acfb6

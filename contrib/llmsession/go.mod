@@ -2,7 +2,7 @@ module github.com/rushteam/beauty/contrib/llmsession
 
 go 1.26.0
 
-toolchain go1.26.5
+toolchain go1.26.11
 
 require (
 	github.com/redis/go-redis/v9 v9.21.0

@@ -8,15 +8,19 @@
 //   - Edge: 节点间的连接(直连、条件、扇出/扇入)
 //   - Workflow: 不可变图定义(由 Builder 构建)
 //   - Engine: 执行器,驱动图的运行并管理状态
+//   - FailurePolicy: 节点失败后原地重试、打回返工(ReworkTo)与执行轮数上限(MaxVisits)
+//   - Fingerprint: 图定义指纹,Checkpoint 记录它,Resume 时定义已变则拒绝
 //
 // 设计原则:图定义与执行分离;节点行为通过 NodeFunc 注入,引擎不关心具体逻辑。
 package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"sync"
 	"sync/atomic"
 
@@ -39,8 +43,10 @@ type NodeFunc func(ctx context.Context, state *State) (routeKey string, err erro
 
 // Node 是图中的一个节点。
 type Node struct {
-	ID   NodeID
-	Func NodeFunc
+	ID      NodeID
+	Func    NodeFunc
+	Policy  FailurePolicy // 失败后的重试/返工策略
+	Version string        // 参与 Workflow.Fingerprint,见 WithVersion
 }
 
 // EdgeType 标识边的类型。
@@ -62,13 +68,19 @@ type Edge struct {
 	FanOut   []NodeID          // EdgeFanOut: 并发目标
 }
 
-// Checkpoint 是工作流执行的检查点,可序列化以实现暂停/恢复。
+// Checkpoint 是工作流执行的检查点,在每个节点成功后(或停在人工关口时)产生。
+// State 是产生时刻的快照,之后的执行不会改动它;整个 Checkpoint 可 JSON 编码后持久化,
+// 在任意进程交给 Engine.Resume 继续执行。
 type Checkpoint struct {
-	WorkflowID  string
-	CurrentNode NodeID
-	State       *State
-	Completed   map[NodeID]bool
-	StepCount   int
+	WorkflowID  string          `json:"workflow_id"`
+	Fingerprint string          `json:"fingerprint"` // 产生检查点时的 Workflow.Fingerprint,Resume 时校验
+	CurrentNode NodeID          `json:"current_node"`
+	RouteKey    string          `json:"route_key,omitempty"` // CurrentNode 返回的路由键,Resume 时据此选下一节点
+	Interrupt   *Interrupt      `json:"interrupt,omitempty"` // 非 nil:停在 CurrentNode 等待答复,Resume 时重新执行该节点
+	State       *State          `json:"state"`
+	Completed   map[NodeID]bool `json:"completed,omitempty"`
+	Visits      map[NodeID]int  `json:"visits,omitempty"` // 各节点已执行轮数,Resume 后继续计入 MaxVisits
+	StepCount   int             `json:"step_count"`
 }
 
 // State 是工作流执行过程中的可变状态容器。
@@ -83,6 +95,12 @@ type State struct {
 
 	outMu  sync.RWMutex
 	output *llm.Response
+
+	failMu  sync.RWMutex
+	failure *Failure
+
+	ansMu   sync.RWMutex
+	answers map[NodeID]Answer // 人工关口的答复,见 Await
 }
 
 // NewState 创建空状态。
@@ -105,15 +123,27 @@ func (s *State) Get(key string) (any, bool) {
 	return v, ok
 }
 
-// GetTyped 类型安全的值获取。
+// GetTyped 类型安全的值获取。从 JSON 恢复的 State(见 UnmarshalJSON)中值以
+// json.RawMessage 保存,首次读取时解码为 T 并缓存。
 func GetTyped[T any](s *State, key string) (T, bool) {
+	var zero T
 	v, ok := s.Get(key)
 	if !ok {
-		var zero T
 		return zero, false
 	}
-	t, ok := v.(T)
-	return t, ok
+	if t, ok := v.(T); ok {
+		return t, true
+	}
+	raw, ok := v.(json.RawMessage)
+	if !ok {
+		return zero, false
+	}
+	var t T
+	if err := json.Unmarshal(raw, &t); err != nil {
+		return zero, false
+	}
+	s.Set(key, t)
+	return t, true
 }
 
 // Messages 返回当前消息列表的快照。
@@ -155,10 +185,16 @@ func (s *State) Output() *llm.Response {
 
 // Workflow 是不可变的图定义。
 type Workflow struct {
-	ID    string
-	nodes map[NodeID]*Node
-	edges map[NodeID][]Edge
+	ID          string
+	nodes       map[NodeID]*Node
+	edges       map[NodeID][]Edge
+	fingerprint string
 }
+
+// Fingerprint 返回图定义指纹:覆盖节点 ID、版本、失败策略与全部边。
+// 运行中的 Checkpoint 记录它,定义变化后旧 Checkpoint 不能 Resume,
+// 避免同一次执行前后跑在两套流程上。
+func (w *Workflow) Fingerprint() string { return w.fingerprint }
 
 // Builder 用于流畅地构建 Workflow。
 type Builder struct {
@@ -177,8 +213,8 @@ func NewBuilder(id string) *Builder {
 	}
 }
 
-// AddNode 添加节点。
-func (b *Builder) AddNode(id NodeID, fn NodeFunc) *Builder {
+// AddNode 添加节点。opts 配置失败策略(WithRetry/WithReworkTo/WithMaxVisits)与版本。
+func (b *Builder) AddNode(id NodeID, fn NodeFunc, opts ...NodeOption) *Builder {
 	if id == StartNode || id == EndNode {
 		b.errors = append(b.errors, fmt.Errorf("workflow: cannot add reserved node %q", id))
 		return b
@@ -187,7 +223,11 @@ func (b *Builder) AddNode(id NodeID, fn NodeFunc) *Builder {
 		b.errors = append(b.errors, fmt.Errorf("workflow: duplicate node %q", id))
 		return b
 	}
-	b.nodes[id] = &Node{ID: id, Func: fn}
+	n := &Node{ID: id, Func: fn}
+	for _, o := range opts {
+		o(n)
+	}
+	b.nodes[id] = n
 	return b
 }
 
@@ -300,14 +340,41 @@ func (b *Builder) Build() (*Workflow, error) {
 		}
 	}
 
+	fanOutTargets := map[NodeID]bool{}
+	for _, edgeList := range b.edges {
+		for _, edge := range edgeList {
+			if edge.Type == EdgeFanOut {
+				for _, t := range edge.FanOut {
+					fanOutTargets[t] = true
+				}
+			}
+		}
+	}
+	for id, n := range b.nodes {
+		p := n.Policy
+		if p.Retries < 0 || p.MaxVisits < 0 || p.Backoff < 0 {
+			b.errors = append(b.errors, fmt.Errorf("workflow: node %q has negative failure policy value", id))
+		}
+		if p.ReworkTo == "" {
+			continue
+		}
+		if _, ok := b.nodes[p.ReworkTo]; !ok {
+			b.errors = append(b.errors, fmt.Errorf("workflow: node %q reworks to unknown node %q", id, p.ReworkTo))
+		}
+		if fanOutTargets[id] {
+			b.errors = append(b.errors, fmt.Errorf("workflow: fan-out branch %q cannot rework (use WithRetry)", id))
+		}
+	}
+
 	if len(b.errors) > 0 {
 		return nil, fmt.Errorf("workflow: build errors: %v", b.errors)
 	}
 
 	return &Workflow{
-		ID:    b.id,
-		nodes: b.nodes,
-		edges: b.edges,
+		ID:          b.id,
+		nodes:       b.nodes,
+		edges:       b.edges,
+		fingerprint: fingerprint(b.id, b.nodes, b.edges),
 	}, nil
 }
 
@@ -338,7 +405,8 @@ func WithOnStep(fn func(step int, nodeID NodeID)) EngineOption {
 	return func(e *Engine) { e.onStep = fn }
 }
 
-// WithCheckpointFunc 设置检查点回调(每步完成后调用)。
+// WithCheckpointFunc 设置检查点回调(每个节点成功后、停在人工关口时调用)。
+// 回调拿到的 Checkpoint 是独立快照,可直接保存或 JSON 编码持久化。
 func WithCheckpointFunc(fn func(ctx context.Context, cp *Checkpoint) error) EngineOption {
 	return func(e *Engine) { e.checkpointFn = fn }
 }
@@ -354,13 +422,21 @@ func NewEngine(wf *Workflow, opts ...EngineOption) *Engine {
 
 // Run 同步执行工作流,返回最终输出。
 func (e *Engine) Run(ctx context.Context, req llm.Request) (*llm.Response, error) {
+	return collect(e.RunIter(ctx, req))
+}
+
+// collect 消费事件流;停在人工关口时返回 *InterruptError(含 Checkpoint)。
+func collect(seq iter.Seq2[agent.Event, error]) (*llm.Response, error) {
 	var result *llm.Response
-	for ev, err := range e.RunIter(ctx, req) {
+	for ev, err := range seq {
 		if err != nil {
 			return nil, err
 		}
-		if ev.Type == agent.EventFinal {
+		switch ev.Type {
+		case agent.EventFinal:
 			result = ev.Response
+		case agent.EventPaused:
+			return nil, ev.Err
 		}
 	}
 	return result, nil
@@ -376,86 +452,189 @@ func (e *Engine) RunIter(ctx context.Context, req llm.Request) iter.Seq2[agent.E
 		state.Set("system", req.System)
 		state.Set("model", req.Model)
 
-		var completed map[NodeID]bool
-		if e.checkpointFn != nil {
-			completed = make(map[NodeID]bool)
-		}
-		step := 0
-
 		current := e.resolveStart()
 		if current == "" {
 			yield(agent.Event{}, fmt.Errorf("workflow: cannot resolve entry point"))
 			return
 		}
+		e.loop(ctx, &run{state: state, completed: map[NodeID]bool{}, visits: map[NodeID]int{}}, current, yield)
+	}
+}
 
-		for current != EndNode && step < e.maxSteps {
-			if err := ctx.Err(); err != nil {
-				yield(agent.Event{}, err)
+// Resume 从检查点同步继续执行,返回最终输出;再次停在人工关口时返回 *InterruptError。
+func (e *Engine) Resume(ctx context.Context, cp *Checkpoint, opts ...ResumeOption) (*llm.Response, error) {
+	return collect(e.ResumeIter(ctx, cp, opts...))
+}
+
+// ResumeIter 从检查点继续执行,cp 本身不会被修改,可重复使用。
+//   - 普通检查点:按 cp.RouteKey 路由到 cp.CurrentNode 的下一节点;
+//   - 人工关口检查点(cp.Interrupt 非 nil):必须用 WithAnswer 提供答复,
+//     关口节点重新执行,其中的 Await 返回该答复。
+//
+// 步数与各节点执行轮数沿用检查点中的值。图定义指纹不一致时返回 ErrDefinitionChanged。
+func (e *Engine) ResumeIter(ctx context.Context, cp *Checkpoint, opts ...ResumeOption) iter.Seq2[agent.Event, error] {
+	return func(yield func(agent.Event, error) bool) {
+		if cp == nil || cp.State == nil {
+			yield(agent.Event{}, fmt.Errorf("workflow: resume requires checkpoint with state"))
+			return
+		}
+		if cp.Fingerprint != e.workflow.fingerprint {
+			yield(agent.Event{}, fmt.Errorf("%w: workflow %q", ErrDefinitionChanged, e.workflow.ID))
+			return
+		}
+		var cfg resumeConfig
+		for _, o := range opts {
+			o(&cfg)
+		}
+		r := &run{state: cp.State.Snapshot(), completed: maps.Clone(cp.Completed), visits: maps.Clone(cp.Visits), step: cp.StepCount}
+		if r.completed == nil {
+			r.completed = map[NodeID]bool{}
+		}
+		if r.visits == nil {
+			r.visits = map[NodeID]int{}
+		}
+		if cp.Interrupt != nil {
+			if cfg.answer == nil {
+				yield(agent.Event{}, fmt.Errorf("%w: node %q", ErrAnswerRequired, cp.Interrupt.Node))
 				return
 			}
-			step++
+			r.state.setAnswer(cp.Interrupt.Node, *cfg.answer)
+			e.loop(ctx, r, cp.Interrupt.Node, yield)
+			return
+		}
+		next, err := e.resolveNext(ctx, cp.CurrentNode, cp.RouteKey, r.state, &r.step, yield)
+		if err != nil {
+			yield(agent.Event{}, err)
+			return
+		}
+		e.loop(ctx, r, next, yield)
+	}
+}
 
-			node, ok := e.workflow.nodes[current]
-			if !ok {
-				yield(agent.Event{}, fmt.Errorf("workflow: unknown node %q", current))
-				return
-			}
+func (e *Engine) checkpoint(r *run, current NodeID, routeKey string, it *Interrupt) *Checkpoint {
+	return &Checkpoint{
+		WorkflowID:  e.workflow.ID,
+		Fingerprint: e.workflow.fingerprint,
+		CurrentNode: current,
+		RouteKey:    routeKey,
+		Interrupt:   it,
+		State:       r.state.Snapshot(),
+		Completed:   maps.Clone(r.completed),
+		Visits:      maps.Clone(r.visits),
+		StepCount:   r.step,
+	}
+}
 
-			if e.onStep != nil {
-				e.onStep(step, current)
-			}
+// run 是一次执行的可变进度。
+type run struct {
+	state     *State
+	completed map[NodeID]bool
+	visits    map[NodeID]int
+	step      int
+}
 
-			routeKey, err := node.Func(ctx, state)
-			if err != nil {
-				yield(agent.Event{}, fmt.Errorf("workflow: node %q: %w", current, err))
-				return
-			}
-			if completed != nil {
-				completed[current] = true
-			}
+func (e *Engine) loop(ctx context.Context, r *run, current NodeID, yield func(agent.Event, error) bool) {
+	for current != EndNode && r.step < e.maxSteps {
+		if err := ctx.Err(); err != nil {
+			yield(agent.Event{}, err)
+			return
+		}
 
-			if !yield(agent.Event{
-				Type:      agent.EventStep,
-				Step:      step,
-				AgentName: string(current),
-				Result:    routeKey,
-			}, nil) {
-				return
-			}
+		node, ok := e.workflow.nodes[current]
+		if !ok {
+			yield(agent.Event{}, fmt.Errorf("workflow: unknown node %q", current))
+			return
+		}
+		r.visits[current]++
+		if limit := node.Policy.MaxVisits; limit > 0 && r.visits[current] > limit {
+			yield(agent.Event{}, fmt.Errorf("%w: node %q ran %d times (max %d)", ErrVisitLimit, current, r.visits[current]-1, limit))
+			return
+		}
+		r.step++
 
+		if e.onStep != nil {
+			e.onStep(r.step, current)
+		}
+
+		routeKey, err := callNode(ctx, node, r.state)
+		if ie, ok := errors.AsType[*InterruptError](err); ok {
+			// 暂停不计入步数与执行轮数:Resume 时该节点重新执行一次。
+			r.step--
+			r.visits[current]--
+			cp := e.checkpoint(r, current, "", &ie.Interrupt)
+			ie.Checkpoint = cp
 			if e.checkpointFn != nil {
-				cp := &Checkpoint{
-					WorkflowID:  e.workflow.ID,
-					CurrentNode: current,
-					State:       state,
-					Completed:   completed,
-					StepCount:   step,
-				}
 				if err := e.checkpointFn(ctx, cp); err != nil {
 					yield(agent.Event{}, fmt.Errorf("workflow: checkpoint: %w", err))
 					return
 				}
 			}
-
-			next, err := e.resolveNext(ctx, current, routeKey, state, &step, yield)
-			if err != nil {
-				yield(agent.Event{}, err)
+			yield(agent.Event{
+				Type:      agent.EventPaused,
+				Step:      r.step,
+				AgentName: string(current),
+				Result:    ie.Interrupt.Prompt,
+				Err:       ie,
+			}, nil)
+			return
+		}
+		r.state.clearAnswer(current)
+		if err != nil {
+			target := node.Policy.ReworkTo
+			if target == "" || ctx.Err() != nil {
+				yield(agent.Event{}, fmt.Errorf("workflow: node %q: %w", current, err))
 				return
 			}
-			current = next
+			r.state.setFailure(Failure{Node: current, Err: err, Visit: r.visits[current]})
+			if !yield(agent.Event{
+				Type:      agent.EventStep,
+				Step:      r.step,
+				AgentName: string(current),
+				Result:    "rework",
+				Err:       err,
+			}, nil) {
+				return
+			}
+			current = target
+			continue
 		}
+		r.state.clearFailure(current)
+		r.completed[current] = true
 
-		if step >= e.maxSteps {
-			yield(agent.Event{}, fmt.Errorf("workflow: exceeded max steps (%d)", e.maxSteps))
+		if !yield(agent.Event{
+			Type:      agent.EventStep,
+			Step:      r.step,
+			AgentName: string(current),
+			Result:    routeKey,
+		}, nil) {
 			return
 		}
 
-		output := state.Output()
-		if output == nil {
-			output = &llm.Response{Content: "workflow completed"}
+		if e.checkpointFn != nil {
+			if err := e.checkpointFn(ctx, e.checkpoint(r, current, routeKey, nil)); err != nil {
+				yield(agent.Event{}, fmt.Errorf("workflow: checkpoint: %w", err))
+				return
+			}
 		}
-		yield(agent.Event{Type: agent.EventFinal, Response: output}, nil)
+
+		next, err := e.resolveNext(ctx, current, routeKey, r.state, &r.step, yield)
+		if err != nil {
+			yield(agent.Event{}, err)
+			return
+		}
+		current = next
 	}
+
+	if r.step >= e.maxSteps && current != EndNode {
+		yield(agent.Event{}, fmt.Errorf("workflow: exceeded max steps (%d)", e.maxSteps))
+		return
+	}
+
+	output := r.state.Output()
+	if output == nil {
+		output = &llm.Response{Content: "workflow completed"}
+	}
+	yield(agent.Event{Type: agent.EventFinal, Response: output}, nil)
 }
 
 func (e *Engine) resolveStart() NodeID {
@@ -515,7 +694,11 @@ func (e *Engine) executeFanOut(ctx context.Context, state *State, edge Edge, ste
 				errs[i] = fmt.Errorf("workflow: fan-out unknown node %q", target)
 				return
 			}
-			_, errs[i] = node.Func(ctx, state)
+			_, err := callNode(ctx, node, state)
+			if ie, ok := errors.AsType[*InterruptError](err); ok {
+				err = fmt.Errorf("workflow: fan-out branch %q cannot await (%s)", target, ie.Interrupt.Prompt)
+			}
+			errs[i] = err
 		}(i, target)
 	}
 	wg.Wait()

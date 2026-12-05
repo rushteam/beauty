@@ -356,9 +356,57 @@ for ev, err := range engine.RunIter(ctx, req) {
 - **Node**:执行单元(agent 调用、LLM 调用、条件判断、数据变换)
 - **Edge**:节点连接(直连、条件路由、扇出/扇入)
 - **State**:类型安全的可变状态容器,在节点间传递
-- **Engine**:执行器,支持 `Run`(同步) / `RunIter`(迭代器) / `WithCheckpoint`(检查点回调)
+- **Engine**:执行器,支持 `Run`(同步) / `RunIter`(迭代器) / `WithCheckpointFunc`(检查点回调) / `Resume`(从检查点继续)
 
 内置节点工厂:`AgentNode`、`LLMNode`、`ConditionNode`、`TransformNode`。
+
+**失败策略与受控返工**:节点可声明失败后的走向,"评审不通过打回实现"无需手写环:
+
+```go
+b.AddNode("implement", implementFn, workflow.WithMaxVisits(3)).             // 最多执行 3 轮
+  AddNode("review", reviewFn,
+      workflow.WithRetry(2, time.Second),                                    // 原地重试 2 次
+      workflow.WithReworkTo("implement"))                                    // 仍失败则打回 implement
+// implement 内用 state.LastFailure() 读取评审意见;超过轮数返回 ErrVisitLimit。
+```
+
+**定义指纹**:`Workflow.Fingerprint()` 覆盖节点、版本(`WithVersion`)、策略与边,写入 Checkpoint;
+流程定义变化后 `Resume` 返回 `ErrDefinitionChanged`,避免一次执行前后跑在两套流程上。
+
+**持久化与跨进程恢复**:Checkpoint 中的 State 是产生时刻的快照,整个 Checkpoint 可 `json.Marshal`
+存库,任意进程 `json.Unmarshal` 后交给 `Engine.Resume`。State 的值以 JSON 形式恢复,`GetTyped[T]`
+首次读取时解码;值必须可 JSON 编码,快照对指针/map 类值是浅拷贝(修改时 `Set` 新值而非原地改)。
+
+**人工关口**:节点里调用 `workflow.Await` 即可暂停等待审批,`ApprovalNode` 是现成的审批节点:
+
+```go
+b.AddNode("review", workflow.ApprovalNode("请审核草稿", func(s *workflow.State) any {
+    v, _ := workflow.GetTyped[string](s, "draft"); return v
+}), workflow.WithReworkTo("draft"))                          // 驳回 → 带意见打回 draft
+
+_, err := eng.Run(ctx, req)
+var ie *workflow.InterruptError
+if errors.As(err, &ie) { save(ie.Checkpoint) }               // 存库,通知审批人
+// ……审批人提交后(可在另一进程)
+out, err := eng.Resume(ctx, cp, workflow.WithAnswer(workflow.Answer{Approved: true}))
+```
+
+关口节点在 Resume 时会重新执行,`Await` 之前的逻辑应保持幂等;扇出分支内不能 `Await`。
+
+### 运行租约与取消
+
+Store 实现 `RunCoordinator` 时(`MemoryRunStore`、`llmcheckpoint` 的 Redis/SQLite),Runner 在 `Run` 与
+`Continue` 期间持有排他租约并自动续约,续约失败或被接管时立即停止,避免多副本双跑。
+`Runner.Cancel(ctx, runID)` 取消正在执行的 run:本进程内立即生效;run 在其他副本时经
+`RunCanceler` 写入取消标记,持有者在下次续约(至多 `RunLeaseTTL/3`)时停止,结果错误包装 `ErrRunCancelRequested`。
+
+### 效果评测(`llm/agent/eval`)
+
+提示词/模型/流程改动的灰度与对比原语:`Bucket`/`InCanary` 稳定分桶;`Arm` 累计一次成功/返工/失败,
+`GradeOutcome`(从 `RunOutcome`)与 `Tracker`/`Track`(从 Runner 或 workflow 事件流,能看到工具报错、
+重新生成、用户插话、节点返工)把一次运行评为 `Clean`/`Reworked`/`Failed`;
+`ProbWorse` 用 Beta 后验精确计算"候选组更差"的概率,`Decide` 据此给出继续/通过/止损;
+`Compare` 换位双评(两轮一致才采信)抵消 LLM 裁判的位置偏好,`LLMJudge` 是基于 `llm.Client` 的裁判实现。
 
 ### OTel 可观测性(`OTelMiddleware`)
 

@@ -1,6 +1,6 @@
 module github.com/rushteam/beauty/tools
 
-go 1.24.0
+go 1.25.0
 
 require github.com/gobuffalo/here v0.6.7
 
@@ -11,4 +11,4 @@ require (
 	google.golang.org/protobuf v1.36.8
 )
 
-require golang.org/x/sys v0.31.0 // indirect
+require golang.org/x/sys v0.44.0 // indirect

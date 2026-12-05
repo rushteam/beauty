@@ -25,12 +25,26 @@ var (
 	ErrRunClaimed = errors.New("agent: run is already claimed")
 	// ErrLeaseLost 表示 lease 已过期、被接管，或令牌不匹配。
 	ErrLeaseLost = errors.New("agent: run lease lost")
+	// ErrRunCancelRequested 表示 run 在执行中被 Runner.Cancel / RunCanceler 请求取消。
+	ErrRunCancelRequested = errors.New("agent: run cancel requested")
+	// ErrRunNotActive 表示 Runner.Cancel 找不到正在执行的 run(已结束、暂停中,或 Store 不支持跨副本取消)。
+	ErrRunNotActive = errors.New("agent: run is not active")
 )
 
 // RunLease 是 RunCoordinator 返回的排他恢复凭证。Token 必须视为不透明值。
 type RunLease struct {
 	Token     string
 	ExpiresAt time.Time
+	// CancelRequested 由 Renew 返回:该 run 已被请求取消,持有者应停止执行。
+	// 取消指令随续约下发,不需要额外的推送通道。
+	CancelRequested bool
+}
+
+// RunCanceler 是 RunCoordinator 的可选扩展:任意副本调用 RequestCancel 标记正在执行的 run,
+// 持有租约的副本在下次 Renew 时收到 CancelRequested 并以 ErrRunCancelRequested 停止。
+// 没有活跃租约时返回 ErrLeaseLost。
+type RunCanceler interface {
+	RequestCancel(ctx context.Context, runID string) error
 }
 
 // RunCoordinator 给暂停 run 提供跨副本的排他恢复协调。
@@ -39,7 +53,7 @@ type RunLease struct {
 // 能续约或释放；TTL 到期后允许其他 worker 接管。Redis 可用 SET NX PX + Lua，
 // SQL 可用带 expires_at 条件的 UPDATE/INSERT 实现。
 //
-// Runner 发现 Store 同时实现本接口时，会在 Continue 期间自动 claim。普通 RunStore
+// Runner 发现 Store 同时实现本接口时，会在 Run 与 Continue 期间自动 claim。普通 RunStore
 // 仍兼容，但只适合调用方保证同一 run 单写者的场景。
 type RunCoordinator interface {
 	Claim(ctx context.Context, runID, owner string, ttl time.Duration) (RunLease, error)
@@ -91,6 +105,7 @@ type MemoryRunStore struct {
 type memoryLease struct {
 	token     string
 	expiresAt time.Time
+	cancel    bool
 }
 
 // NewMemoryRunStore 创建空的内存 Store。
@@ -175,9 +190,25 @@ func (s *MemoryRunStore) Renew(_ context.Context, id string, lease RunLease, ttl
 	if !ok || current.token != lease.Token || !current.expiresAt.After(now) {
 		return RunLease{}, ErrLeaseLost
 	}
-	renewed := RunLease{Token: lease.Token, ExpiresAt: now.Add(ttl)}
-	s.leases[id] = memoryLease{token: renewed.Token, expiresAt: renewed.ExpiresAt}
+	renewed := RunLease{Token: lease.Token, ExpiresAt: now.Add(ttl), CancelRequested: current.cancel}
+	s.leases[id] = memoryLease{token: renewed.Token, expiresAt: renewed.ExpiresAt, cancel: current.cancel}
 	return renewed, nil
+}
+
+// RequestCancel 实现 RunCanceler。
+func (s *MemoryRunStore) RequestCancel(_ context.Context, id string) error {
+	if s == nil || id == "" {
+		return ErrLeaseLost
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, ok := s.leases[id]
+	if !ok || !current.expiresAt.After(time.Now()) {
+		return ErrLeaseLost
+	}
+	current.cancel = true
+	s.leases[id] = current
+	return nil
 }
 
 // Release 实现 RunCoordinator。

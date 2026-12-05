@@ -58,6 +58,12 @@ func (r *Runner) Continue(ctx context.Context, runID string, resolutions []Resol
 		}
 		defer release()
 		out := r.continueLoop(leaseCtx, runID, resolutions, emit, tools, maxSteps)
+		release() // 先释放再产出终态事件:调用方可能在循环体内立即 Continue 该 run
+		if out.Status == StatusError {
+			if cause := leaseStopCause(ctx, leaseCtx); cause != nil {
+				out.Err = fmt.Errorf("agent: run %q stopped: %w", runID, errors.Join(cause, out.Err))
+			}
+		}
 		switch out.Status {
 		case StatusDone:
 			yield(Event{Type: EventFinal, Response: out.Response, RunID: out.RunID, AgentName: r.Name, TriggerType: tt, TriggerID: tid}, nil)
@@ -138,7 +144,20 @@ func (r *Runner) coreRunFunc() AgentRunFunc {
 				yield(e, nil)
 			}
 
-			outcome := r.runLoop(ctx, runID, req, nil, 1, emit, tools, maxSteps)
+			leaseCtx, release, err := r.claimRun(ctx, runID)
+			if err != nil {
+				out := leaseError(runID, err)
+				yield(Event{Type: EventError, RunID: runID, Err: out.Err, AgentName: r.Name, TriggerType: tt, TriggerID: tid}, out.Err)
+				return
+			}
+			defer release()
+			outcome := r.runLoop(leaseCtx, runID, req, nil, 1, emit, tools, maxSteps)
+			release() // 先释放再产出终态事件:调用方可能在循环体内立即 Continue 该 run
+			if outcome.Status == StatusError {
+				if cause := leaseStopCause(ctx, leaseCtx); cause != nil {
+					outcome.Err = fmt.Errorf("agent: run %q stopped: %w", runID, errors.Join(cause, outcome.Err))
+				}
+			}
 
 			for _, cp := range r.ContextProvs {
 				_ = cp.Invoked(ctx, &outcome)

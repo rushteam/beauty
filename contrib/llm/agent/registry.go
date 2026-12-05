@@ -23,6 +23,8 @@ type runEntry struct {
 //	ctx, finish, ok := reg.Start(r.Context(), requestID, 30*time.Second)
 //	out := runner.Run(ctx, req)
 //	finish(out.Err) // Done 时传 nil;Paused 可 finish(nil) 并自行记 StatusPaused
+//
+// Registry 只管本进程、按业务 requestID 取消;按 runID 跨副本取消见 Runner.Cancel。
 type Registry struct {
 	mu sync.Mutex
 	m  map[string]*runEntry

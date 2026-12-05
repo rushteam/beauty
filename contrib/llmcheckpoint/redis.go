@@ -163,25 +163,59 @@ func (s *RedisStore) Renew(ctx context.Context, runID string, lease agent.RunLea
 	if err != nil {
 		return agent.RunLease{}, err
 	}
-	const script = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("PEXPIRE", KEYS[1], ARGV[2]) else return 0 end`
-	ok, err := s.rdb.Eval(ctx, script, []string{key}, lease.Token, ttl.Milliseconds()).Int()
+	// 返回 0 = 租约已丢失;1 = 已续约;2 = 已续约且被请求取消。
+	const script = `local v = redis.call("GET", KEYS[1])
+if v == ARGV[1] then redis.call("PEXPIRE", KEYS[1], ARGV[2]) return 1 end
+if v == ARGV[1] .. ARGV[3] then redis.call("PEXPIRE", KEYS[1], ARGV[2]) return 2 end
+return 0`
+	ok, err := s.rdb.Eval(ctx, script, []string{key}, lease.Token, ttl.Milliseconds(), leaseCancelSuffix).Int()
 	if err != nil {
 		return agent.RunLease{}, err
 	}
 	if ok == 0 {
 		return agent.RunLease{}, agent.ErrLeaseLost
 	}
-	return agent.RunLease{Token: lease.Token, ExpiresAt: time.Now().Add(ttl)}, nil
+	return agent.RunLease{Token: lease.Token, ExpiresAt: time.Now().Add(ttl), CancelRequested: ok == 2}, nil
 }
 
-// Release 只删除自己持有的租约。
+// leaseCancelSuffix 追加在租约值(token)之后表示已请求取消。标记与租约同 key,
+// 兼容 Redis Cluster,且随租约过期或被接管一起失效。
+const leaseCancelSuffix = ":cancel"
+
+// RequestCancel 实现 agent.RunCanceler。
+func (s *RedisStore) RequestCancel(ctx context.Context, runID string) error {
+	key, err := s.leaseKey(runID)
+	if err != nil {
+		return err
+	}
+	const script = `local v = redis.call("GET", KEYS[1])
+if not v then return 0 end
+local ttl = redis.call("PTTL", KEYS[1])
+if ttl <= 0 then return 0 end
+if string.sub(v, -string.len(ARGV[1])) ~= ARGV[1] then
+  redis.call("SET", KEYS[1], v .. ARGV[1], "PX", ttl)
+end
+return 1`
+	ok, err := s.rdb.Eval(ctx, script, []string{key}, leaseCancelSuffix).Int()
+	if err != nil {
+		return err
+	}
+	if ok == 0 {
+		return agent.ErrLeaseLost
+	}
+	return nil
+}
+
+// Release 只删除自己持有的租约(含取消标记)。
 func (s *RedisStore) Release(ctx context.Context, runID string, lease agent.RunLease) error {
 	key, err := s.leaseKey(runID)
 	if err != nil {
 		return err
 	}
-	const script = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end`
-	ok, err := s.rdb.Eval(ctx, script, []string{key}, lease.Token).Int()
+	const script = `local v = redis.call("GET", KEYS[1])
+if v == ARGV[1] or v == ARGV[1] .. ARGV[2] then return redis.call("DEL", KEYS[1]) end
+return 0`
+	ok, err := s.rdb.Eval(ctx, script, []string{key}, lease.Token, leaseCancelSuffix).Int()
 	if err != nil {
 		return err
 	}
@@ -255,4 +289,5 @@ func (s *RedisStore) EventCount(ctx context.Context, runID string) (int, error) 
 var (
 	_ agent.CheckpointStore = (*RedisStore)(nil)
 	_ agent.RunCoordinator  = (*RedisStore)(nil)
+	_ agent.RunCanceler     = (*RedisStore)(nil)
 )

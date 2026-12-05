@@ -43,6 +43,10 @@ CREATE TABLE IF NOT EXISTS run_leases (
   id TEXT PRIMARY KEY,
   token TEXT NOT NULL,
   expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_lease_cancels (
+  id TEXT PRIMARY KEY,
+  token TEXT NOT NULL
 )`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("llmcheckpoint: migrate: %w", err)
@@ -142,11 +146,39 @@ WHERE id=? AND token=? AND expires_at > ?
 	if affected == 0 {
 		return agent.RunLease{}, agent.ErrLeaseLost
 	}
-	return agent.RunLease{Token: lease.Token, ExpiresAt: expires}, nil
+	var cancel int
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM run_lease_cancels WHERE id=? AND token=?`, runID, lease.Token).Scan(&cancel)
+	if err != nil {
+		return agent.RunLease{}, err
+	}
+	return agent.RunLease{Token: lease.Token, ExpiresAt: expires, CancelRequested: cancel > 0}, nil
+}
+
+// RequestCancel 实现 agent.RunCanceler。取消标记绑定当前租约的 token,
+// 租约被接管后旧标记自然失效。
+func (s *SQLiteStore) RequestCancel(ctx context.Context, runID string) error {
+	result, err := s.db.ExecContext(ctx, `
+INSERT OR REPLACE INTO run_lease_cancels(id, token)
+SELECT id, token FROM run_leases WHERE id=? AND expires_at > ?
+`, runID, time.Now().UnixMilli())
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return agent.ErrLeaseLost
+	}
+	return nil
 }
 
 // Release 实现 agent.RunCoordinator。
 func (s *SQLiteStore) Release(ctx context.Context, runID string, lease agent.RunLease) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM run_lease_cancels WHERE id=? AND token=?`, runID, lease.Token); err != nil {
+		return err
+	}
 	result, err := s.db.ExecContext(ctx, `DELETE FROM run_leases WHERE id=? AND token=?`, runID, lease.Token)
 	if err != nil {
 		return err
@@ -215,4 +247,5 @@ func (s *SQLiteStore) EventCount(ctx context.Context, runID string) (int, error)
 var (
 	_ agent.CheckpointStore = (*SQLiteStore)(nil)
 	_ agent.RunCoordinator  = (*SQLiteStore)(nil)
+	_ agent.RunCanceler     = (*SQLiteStore)(nil)
 )

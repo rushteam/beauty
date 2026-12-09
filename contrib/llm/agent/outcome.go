@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -44,7 +45,8 @@ type Requirement struct {
 type Resolution struct {
 	ID       string
 	Approved bool
-	Reason   string // 拒绝时作为工具结果喂回模型
+	Reason   string          // 拒绝时作为工具结果喂回模型;工作流关口用作 Answer.Comment
+	Data     json.RawMessage // 可选补充数据;工作流关口映射到 Answer.Data(修改后的参数等)
 }
 
 // RunOutcome 是 Agent.Run / Continue 的统一结果。

@@ -185,7 +185,7 @@ func (c *Chain) stepSource(i int) string {
 func (c *Chain) Run(ctx context.Context, req llm.Request, opts ...Option) iter.Seq2[Event, error] {
 	return func(yield func(Event, error) bool) {
 		c.ensureStore()
-		out := c.runFrom(ctx, newRunID(), req, 0, "", yield, opts...)
+		out := c.runFrom(ctx, newRunID(), req, 0, nil, yield, opts...)
 		switch out.Status {
 		case StatusDone:
 			yield(Event{Type: EventFinal, Response: out.Response, RunID: out.RunID, AgentName: c.Name}, nil)
@@ -247,18 +247,16 @@ func (c *Chain) continueSync(ctx context.Context, runID string, resolutions []Re
 		return outcomeError(runID, out.Response, out.Messages, out.Err)
 	case StatusDone:
 		c.resumes.Delete(runID)
-		content := ""
-		if out.Response != nil {
-			content = out.Response.Content
-		}
 		_ = c.Store.Delete(ctx, runID)
-		return c.runFrom(ctx, runID, snap.Request, snap.ChainStep+1, content, emit, opts...)
+		return c.runFrom(ctx, runID, snap.Request, snap.ChainStep+1, out.Response, emit, opts...)
 	default:
 		return outcomeError(runID, out.Response, out.Messages, fmt.Errorf("agent: chain unexpected status %q", out.Status))
 	}
 }
 
-func (c *Chain) runFrom(ctx context.Context, runID string, req llm.Request, start int, prevContent string, emit func(Event, error) bool, opts ...Option) RunOutcome {
+// runFrom 从第 start 步执行到末尾;prev 是上一步的输出(恢复暂停步后传入),
+// start 已越过最后一步时它就是整条链的结果。
+func (c *Chain) runFrom(ctx context.Context, runID string, req llm.Request, start int, prev *llm.Response, emit func(Event, error) bool, opts ...Option) RunOutcome {
 	if len(c.Steps) == 0 {
 		return outcomeError(runID, nil, nil, fmt.Errorf("agent: empty chain"))
 	}
@@ -266,8 +264,11 @@ func (c *Chain) runFrom(ctx context.Context, runID string, req llm.Request, star
 	if start == 0 {
 		cp.Started(ctx, runID, req)
 	}
-	var last *llm.Response
-	content := prevContent
+	last := prev
+	content := ""
+	if prev != nil {
+		content = prev.Content
+	}
 	for i := start; i < len(c.Steps); i++ {
 		if err := ctx.Err(); err != nil {
 			return outcomeError(runID, last, nil, err)

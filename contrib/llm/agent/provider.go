@@ -178,6 +178,7 @@ func buildAgentModeParams(toolNames []string) json.RawMessage {
 }
 
 // RAGContextProvider 是一个通用 RAG 上下文注入器,在每次运行前用查询函数检索相关文档。
+// 需要来源编号引用、相关度过滤或检索工具时用 agent/rag。
 func RAGContextProvider(retrieve func(ctx context.Context, query string) ([]string, error)) ContextProvider {
 	return ContextProviderFunc(func(ctx context.Context, req *llm.Request) ([]llm.Message, []Tool, error) {
 		query := lastUserContent(req.Messages)

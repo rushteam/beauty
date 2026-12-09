@@ -393,6 +393,46 @@ out, err := eng.Resume(ctx, cp, workflow.WithAnswer(workflow.Answer{Approved: tr
 
 关口节点在 Resume 时会重新执行,`Await` 之前的逻辑应保持幂等;扇出分支内不能 `Await`。
 
+**检查点存储与回溯**:`WithCheckpointStore(store)` 后,每次执行都有 RunID(事件的 `RunID`,
+可用 `WithRunID` 指定),每步检查点自动入库;`ResumeRun(ctx, runID, ...)` 从最新检查点恢复,
+`ListCheckpoints` 取全部历史,把其中任意一个交给 `Resume` 即从那一步重跑(时间回溯)。
+内置 `MemoryCheckpointStore`;`contrib/llmcheckpoint` 的 `RedisStore`/`SQLiteStore` 同时实现
+`agent.RunStore` 与 `CheckpointStore`(`WithMaxWorkflowCheckpoints` 限制保留条数)。
+默认不自动删除;`WithAutoDeleteCheckpoints` 在成功跑完后清理,失败或停在关口时保留;也可自行
+`DeleteCheckpoints` / 配 TTL。
+
+```go
+store, _ := llmcheckpoint.NewRedis(rdb, llmcheckpoint.WithMaxWorkflowCheckpoints(50))
+eng := workflow.NewEngine(w, workflow.WithCheckpointStore(store), workflow.WithAutoDeleteCheckpoints())
+_, err := eng.Run(ctx, req, workflow.WithRunID("order-42"))
+// ……审批后
+out, err := eng.ResumeRun(ctx, "order-42", workflow.WithAnswer(workflow.Answer{Approved: true}))
+```
+
+**作为 Agent 组合**:`engine.AsAgent(name, desc)` 返回 `agent.Agent`,可放进 `Chain`/`Team`/`Handoff`。
+关口暂停变成 `EventPaused`,其 Requirement 的工具名是 `workflow.GateToolName`、参数是 `GateRequest`
+(节点、路径、提示、数据);`Continue` 时以 `Resolution.Approved`/`Reason`/`Data` 映射为
+`Answer.Approved`/`Comment`/`Data`。未配置存储时自动使用内存存储。
+
+**子工作流**:`SubworkflowNode(sub)` 把另一个 Engine 当作节点运行,子流程里的关口会冒泡成父流程的
+暂停,`Interrupt.Path` 给出从父节点到实际关口的路径;对父流程 `Resume` 即把答复转交给子流程。
+子流程完成后其输出写入父节点输出,并追加为一条 assistant 消息。
+
+**可视化与节点级追踪**:`w.Mermaid()` 导出 Mermaid flowchart(条件分支、扇出/扇入、返工、
+重试次数都会画出),`MermaidHighlight(cp)` 按检查点给已完成/停在关口的节点着色。
+`WithNodeTrace(fn)` 在每次节点尝试后回调 `NodeTrace`(runID、步号、第几次尝试、耗时、路由键、错误、
+是否暂停、是否扇出分支);`WithTracer(t)` 用 `agent.Tracer` 为每次尝试开 `SpanWorkflow` span,
+节点里的模型/Agent 调用沿 ctx 自动成为子 span。
+
+```go
+eng := workflow.NewEngine(w,
+    workflow.WithTracer(myOTelBridge),
+    workflow.WithNodeTrace(func(ctx context.Context, t workflow.NodeTrace) {
+        slog.InfoContext(ctx, "node", "run", t.RunID, "node", t.Node, "attempt", t.Attempt, "cost", t.Duration, "err", t.Err)
+    }))
+fmt.Println(w.Mermaid(workflow.MermaidHighlight(cp)))
+```
+
 ### 运行租约与取消
 
 Store 实现 `RunCoordinator` 时(`MemoryRunStore`、`llmcheckpoint` 的 Redis/SQLite),Runner 在 `Run` 与
@@ -566,6 +606,28 @@ mem, _ := memoryvector.New(openai.New(key), vector.NewMemoryStore())
 r.Tools = append(r.Tools, memory.Tools(mem, "user-42")...)
 ```
 
+### 检索增强(`llm/agent/rag`)
+
+`rag.New(retriever, ...)` 是一个 `ContextProvider`:运行前用最后一条用户消息检索,把结果按 `[1] 标题 (出处)`
+编号注入,并提示模型用 `[n]` 标注引用;`WithSearchTool` 再给模型一个检索工具做追问检索,
+同一次运行内编号连续、同一文档编号不变。`WithOnRetrieve` 拿到带 `Ref` 的文档,配合 `rag.Cited(answer)`
+把回答里的 `[n]` 映射回出处。检索源实现 `rag.Retriever`,或用 `rag.FromMemory` 接 `memory.Store`。
+
+```go
+p := rag.New(rag.FromMemory(mem, "user-42"),
+    rag.WithTopK(4), rag.WithMinScore(0.3), rag.WithMaxDocChars(800),
+    rag.WithSearchTool("", ""),                                  // 默认名 search_knowledge
+    rag.WithOnError(func(ctx context.Context, err error) {}),    // 检索失败降级为不注入
+    rag.WithOnRetrieve(func(ctx context.Context, q string, docs []rag.Document) { saveSources(ctx, docs) }))
+r.ContextProvs = append(r.ContextProvs, p)
+// 回答后:for _, n := range rag.Cited(resp.Content) { ... 第 n 条出处 ... }
+```
+
+`WithoutAutoInject()` 只提供检索工具,由模型决定何时检索。`WithMinScore` 依赖检索源填 `Score`
+(`memory.Item.Score`;`contrib/memoryvector` 会写入向量相关度;Score 为 0 视为未提供,不过滤)。
+`Runner.Continue` 会挂回本轮 ContextProvider 注入的工具:同进程保留闭包状态(引用编号连续),
+跨进程会重新 `Invoking` 只取工具、不重复注入消息。
+
 ### 中途插话 + Hooks
 
 ```go
@@ -605,6 +667,16 @@ r := &agent.Runner{Client: cli, Tools: jobs.Tools()}
 每个任务只保留最近 `BufferBytes`(默认 1 MiB)输出,被挤掉的字节数在 `dropped_bytes` 里;单次读取上限是 `MaxOutput`。
 同时运行最多 `MaxJobs`(默认 8)个,已结束的任务保留最近 `KeepFinished`(默认 32)个。
 Unix 上每个任务是独立进程组,kill/超时/`Close` 会连同它派生的子进程一起结束。
+
+**环境探测**:`shelltool.NewEnvProvider(cfg)` 是一个 `ContextProvider`,首次运行时探测操作系统与发行版、shell、
+工作目录和常用命令(`DefaultProbeCommands`:git、go、node、python3、docker、kubectl…)的版本,缓存后每轮追加到
+`req.System`,让模型按本机实际环境写命令、不去用没装的工具。命令不经 shell 直接执行,单条默认 2s 超时;
+装了新工具后调 `Refresh()`。只要数据时用 `shelltool.Probe(ctx, cfg)`。
+
+```go
+r := &agent.Runner{Client: cli, Tools: []agent.Tool{shelltool.New(cfg)},
+    ContextProvs: []agent.ContextProvider{shelltool.NewEnvProvider(shelltool.ProbeConfig{WorkDir: repo})}}
+```
 
 ### 持久信箱(`llm/agent/inbox`)
 
@@ -649,13 +721,14 @@ app := beauty.New(beauty.WithService(w)) // Worker 满足 beauty.Service
 import "github.com/rushteam/beauty/contrib/llm/agent/skills"
 
 sk, _ := skills.Load(skills.LocalSkills{Dir: "./skills"})
-r := &agent.Runner{Client: cli, Tools: sk.Tools()} // 三个元工具:instructions/reference/script
+r := &agent.Runner{Client: cli, Tools: sk.Tools()} // 元工具:instructions/reference/script(+ run_skill_script)
 out := agent.CollectOutcome(r.Run(ctx, llm.Request{Model: "gpt-4o", System: sk.SystemPrompt(),
     Messages: []llm.Message{{Role: llm.User, Content: "..."}}}))
 resp, _ := out.Final()
 ```
 
-脚本执行默认关闭(只读),`sk.EnableExec(30*time.Second)` 显式开启;文件访问带路径穿越防护。
+脚本执行默认关闭(只读),`sk.EnableExec(30*time.Second)` 开启 `run_skill_script`,默认每次执行需审批
+(`WithExecPermission` 调整);文件访问带路径穿越防护。
 详见 [`llm/agent/skills`](agent/skills)。
 
 ## Prompt 组装协议(`llm/prompt`)

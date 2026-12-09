@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/rushteam/beauty/contrib/llm"
+	"github.com/rushteam/beauty/contrib/llm/agent"
+	"github.com/rushteam/beauty/contrib/llm/agent/agenttest"
 	"github.com/rushteam/beauty/contrib/llm/agent/skills"
 )
 
@@ -235,12 +237,79 @@ func TestTool_GetScript_ReadAndExecGate(t *testing.T) {
 		t.Fatal("未 EnableExec 时执行应被拦")
 	}
 
-	// 开启后执行 → 拿到输出。
-	sk.EnableExec(5 * time.Second)
+	for _, tl := range sk.Tools() {
+		if tl.Def.Name == "run_skill_script" {
+			t.Fatal("未 EnableExec 时不应提供 run_skill_script")
+		}
+	}
+
+	// 开启后 get_skill_script 仍只读,执行走 run_skill_script。
+	sk.EnableExec(30 * time.Second)
 	out, _ = call(context.Background(), json.RawMessage(`{"skill_name":"greeter","script_path":"hello.sh","execute":true}`))
+	if e, _ := decode(t, out)["error"].(string); !strings.Contains(e, "run_skill_script") {
+		t.Fatalf("应提示改用 run_skill_script: %s", out)
+	}
+	out, _ = toolByName(t, sk, "run_skill_script")(context.Background(), json.RawMessage(`{"skill_name":"greeter","script_path":"hello.sh"}`))
 	m := decode(t, out)
 	if m["error"] != nil || !strings.Contains(m["output"].(string), "hi-from-script") {
 		t.Fatalf("执行结果 = %v", m)
+	}
+	out, _ = toolByName(t, sk, "run_skill_script")(context.Background(), json.RawMessage(`{"skill_name":"greeter","script_path":"../SKILL.md"}`))
+	if decode(t, out)["error"] == nil {
+		t.Fatal("未登记的脚本不应执行")
+	}
+}
+
+func TestRunScriptPermission(t *testing.T) {
+	sk := loadOne(t).EnableExec(30 * time.Second)
+	perm := func() agent.Permission {
+		for _, tl := range sk.Tools() {
+			if tl.Def.Name == "run_skill_script" {
+				return tl.Permission
+			}
+			if tl.Permission != agent.PermitAllow {
+				t.Fatalf("只读工具 %s 不应需要审批", tl.Def.Name)
+			}
+		}
+		t.Fatal("缺少 run_skill_script")
+		return 0
+	}
+	if perm() != agent.PermitAsk {
+		t.Fatal("执行默认应需审批")
+	}
+	if !strings.Contains(sk.SystemPrompt(), "run_skill_script") {
+		t.Fatal("目录应说明 run_skill_script")
+	}
+	sk.WithExecPermission(agent.PermitAllow)
+	if perm() != agent.PermitAllow {
+		t.Fatal("WithExecPermission 应生效")
+	}
+}
+
+// 端到端:模型调用 run_skill_script → Runner 暂停待审批 → 批准后才真正执行。
+func TestRunScriptNeedsApproval(t *testing.T) {
+	sk := loadOne(t).EnableExec(30 * time.Second)
+	var ran bool
+	sk.WithScriptExecutor(func(context.Context, string, string, []string) (string, error) {
+		ran = true
+		return "done", nil
+	})
+	turns := agenttest.NewResponseBuilder().
+		AddToolCall("c1", "run_skill_script", `{"skill_name":"greeter","script_path":"hello.sh","args":["x"]}`).
+		NewTurn().AddText("ok").Build()
+	r := agenttest.NewRunner(turns, sk.Tools()...)
+	ctx := context.Background()
+
+	out := agent.CollectOutcome(r.Run(ctx, llm.Request{Model: "m", Messages: []llm.Message{{Role: llm.User, Content: "run"}}}))
+	if !out.IsPaused() || len(out.Requirements) != 1 || out.Requirements[0].ToolCall.Name != "run_skill_script" {
+		t.Fatalf("应暂停待审批: %s %+v", out.Status, out.Requirements)
+	}
+	if ran {
+		t.Fatal("审批前不应执行")
+	}
+	out = agent.CollectOutcome(r.Continue(ctx, out.RunID, []agent.Resolution{{ID: out.Requirements[0].ID, Approved: true}}))
+	if _, err := out.Final(); err != nil || !ran {
+		t.Fatalf("批准后应执行: ran=%v err=%v", ran, err)
 	}
 }
 
@@ -263,16 +332,16 @@ func TestLoad_ValidationErrors(t *testing.T) {
 // WithScriptExecutor:注入的执行器替换默认本地进程执行,并收到 path/cwd/args。
 func TestTool_WithScriptExecutor(t *testing.T) {
 	sk := loadOne(t)
-	sk.EnableExec(5 * time.Second)
+	sk.EnableExec(30 * time.Second)
 	var gotPath, gotCwd string
 	var gotArgs []string
 	sk.WithScriptExecutor(func(_ context.Context, path, cwd string, args []string) (string, error) {
 		gotPath, gotCwd, gotArgs = path, cwd, args
 		return "sandboxed-out", nil
 	})
-	call := toolByName(t, sk, "get_skill_script")
+	call := toolByName(t, sk, "run_skill_script")
 	out, _ := call(context.Background(),
-		json.RawMessage(`{"skill_name":"greeter","script_path":"hello.sh","execute":true,"args":["a","b"]}`))
+		json.RawMessage(`{"skill_name":"greeter","script_path":"hello.sh","args":["a","b"]}`))
 	m := decode(t, out)
 	if m["error"] != nil || m["output"] != "sandboxed-out" {
 		t.Fatalf("应走注入的执行器: %v", m)
@@ -288,9 +357,9 @@ func TestTool_WithScriptExecutor(t *testing.T) {
 // 未设 executor 时,默认仍走本地进程(向后兼容)。
 func TestTool_DefaultLocalExecUnchanged(t *testing.T) {
 	sk := loadOne(t)
-	sk.EnableExec(5 * time.Second)
-	call := toolByName(t, sk, "get_skill_script")
-	out, _ := call(context.Background(), json.RawMessage(`{"skill_name":"greeter","script_path":"hello.sh","execute":true}`))
+	sk.EnableExec(30 * time.Second)
+	call := toolByName(t, sk, "run_skill_script")
+	out, _ := call(context.Background(), json.RawMessage(`{"skill_name":"greeter","script_path":"hello.sh"}`))
 	m := decode(t, out)
 	if m["error"] != nil || !strings.Contains(m["output"].(string), "hi-from-script") {
 		t.Fatalf("默认本地执行应照旧工作: %v", m)

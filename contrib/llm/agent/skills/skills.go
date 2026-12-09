@@ -14,14 +14,16 @@ import (
 	"github.com/rushteam/beauty/contrib/llm/agent"
 )
 
-// Skills 是加载后的技能集合,负责生成 system prompt 目录快照与三个元工具,供 agent.Runner 使用。
-// 脚本执行默认关闭(只读),用 EnableExec 显式开启。
+// Skills 是加载后的技能集合,负责生成 system prompt 目录快照与元工具,供 agent.Runner 使用。
+// 脚本执行默认关闭(只读),用 EnableExec 显式开启;开启后由单独的 run_skill_script 工具执行,
+// 默认需要人工审批(见 WithExecPermission)。
 type Skills struct {
 	byName      map[string]Skill
 	order       []string
 	allowExec   bool
 	execTimeout time.Duration
 	executor    ScriptExecutor
+	execPerm    agent.Permission
 }
 
 // ScriptExecutor 是脚本执行器:在(可能沙箱化的)环境里运行技能脚本。
@@ -34,7 +36,7 @@ type ScriptExecutor func(ctx context.Context, path, cwd string, args []string) (
 
 // Load 从若干 loader 加载全部技能(按名去重,后者覆盖先者)。
 func Load(loaders ...Loader) (*Skills, error) {
-	s := &Skills{byName: map[string]Skill{}, execTimeout: 30 * time.Second}
+	s := &Skills{byName: map[string]Skill{}, execTimeout: 30 * time.Second, execPerm: agent.PermitAsk}
 	for _, l := range loaders {
 		list, err := l.Load()
 		if err != nil {
@@ -50,13 +52,20 @@ func Load(loaders ...Loader) (*Skills, error) {
 	return s, nil
 }
 
-// EnableExec 允许 get_skill_script 以 execute=true 运行脚本,并设置单次执行超时(<=0 用 30s)。
+// EnableExec 开启 run_skill_script 工具,并设置单次执行超时(<=0 用 30s)。
 // 默认关闭:执行任意本地脚本是安全敏感操作(policy),需调用方显式开启。返回自身便于链式调用。
 func (s *Skills) EnableExec(timeout time.Duration) *Skills {
 	s.allowExec = true
 	if timeout > 0 {
 		s.execTimeout = timeout
 	}
+	return s
+}
+
+// WithExecPermission 设置 run_skill_script 的工具权限,默认 agent.PermitAsk(每次执行需审批,
+// 审批方能看到技能名、脚本路径与参数)。执行器已是沙箱(如 wasm)时可设为 agent.PermitAllow。
+func (s *Skills) WithExecPermission(p agent.Permission) *Skills {
+	s.execPerm = p
 	return s
 }
 
@@ -93,7 +102,10 @@ func (s *Skills) SystemPrompt() string {
 	b.WriteString("你可以使用下列技能(领域知识包)。目录只含名称与描述;完整说明需按需加载:\n")
 	b.WriteString("1. get_skill_instructions(skill_name):命中任务时先取该技能的完整说明;\n")
 	b.WriteString("2. get_skill_reference(skill_name, reference_path):按需读引用文档;\n")
-	b.WriteString("3. get_skill_script(skill_name, script_path, execute):读或(允许时)执行脚本。\n")
+	b.WriteString("3. get_skill_script(skill_name, script_path):读脚本内容;\n")
+	if s.allowExec {
+		b.WriteString("4. run_skill_script(skill_name, script_path, args):执行脚本并返回输出,可能需要人工审批。\n")
+	}
 	b.WriteString("仅在需要时才加载详情。可用技能:\n")
 	for _, sk := range visible {
 		b.WriteString("<skill>\n")
@@ -128,7 +140,7 @@ func (s *Skills) Expand(name string) (Skill, bool) {
 }
 
 // AsContextProvider 把技能集合适配为 agent.ContextProvider:
-// 每次 Invoking 将 SystemPrompt 追加到 req.System,并注入三个元工具。
+// 每次 Invoking 将 SystemPrompt 追加到 req.System,并注入 Tools 返回的元工具。
 func (s *Skills) AsContextProvider() agent.ContextProvider {
 	return &skillsContextProvider{s: s}
 }
@@ -147,9 +159,10 @@ func (p *skillsContextProvider) Invoking(_ context.Context, req *llm.Request) ([
 
 func (p *skillsContextProvider) Invoked(context.Context, *agent.RunOutcome) error { return nil }
 
-// Tools 返回三个访问技能的 agent.Tool,直接放进 agent.Runner.Tools。
+// Tools 返回访问技能的 agent.Tool,直接放进 agent.Runner.Tools:三个只读工具,
+// EnableExec 后再加 run_skill_script。
 func (s *Skills) Tools() []agent.Tool {
-	return []agent.Tool{
+	tools := []agent.Tool{
 		{
 			Def: llm.ToolDef{
 				Name:        "get_skill_instructions",
@@ -169,12 +182,24 @@ func (s *Skills) Tools() []agent.Tool {
 		{
 			Def: llm.ToolDef{
 				Name:        "get_skill_script",
-				Description: "读取或执行某技能 scripts/ 下的脚本。execute=true 运行并返回输出(需服务端开启),否则(默认)返回脚本内容。",
-				Parameters:  json.RawMessage(`{"type":"object","properties":{"skill_name":{"type":"string"},"script_path":{"type":"string"},"execute":{"type":"boolean"},"args":{"type":"array","items":{"type":"string"}}},"required":["skill_name","script_path"]}`),
+				Description: "读取某技能 scripts/ 下的脚本内容。",
+				Parameters:  json.RawMessage(`{"type":"object","properties":{"skill_name":{"type":"string"},"script_path":{"type":"string"}},"required":["skill_name","script_path"]}`),
 			},
 			Call: s.getScript,
 		},
 	}
+	if s.allowExec {
+		tools = append(tools, agent.Tool{
+			Def: llm.ToolDef{
+				Name:        "run_skill_script",
+				Description: "执行某技能 scripts/ 下的脚本并返回输出。",
+				Parameters:  json.RawMessage(`{"type":"object","properties":{"skill_name":{"type":"string"},"script_path":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["skill_name","script_path"]}`),
+			},
+			Call:       s.runScript,
+			Permission: s.execPerm,
+		})
+	}
+	return tools
 }
 
 // —— 工具实现:返回值是喂回模型的 JSON 字符串;“找不到”类问题以 JSON 里的 error 字段返回
@@ -230,34 +255,59 @@ func (s *Skills) getReference(_ context.Context, args json.RawMessage) (string, 
 	return jsonResult(map[string]any{"skill_name": sk.Name, "reference_path": in.ReferencePath, "content": string(data)})
 }
 
-func (s *Skills) getScript(ctx context.Context, args json.RawMessage) (string, error) {
-	var in struct {
-		SkillName  string   `json:"skill_name"`
-		ScriptPath string   `json:"script_path"`
-		Execute    bool     `json:"execute"`
-		Args       []string `json:"args"`
-	}
-	_ = json.Unmarshal(args, &in)
+type scriptArgs struct {
+	SkillName  string   `json:"skill_name"`
+	ScriptPath string   `json:"script_path"`
+	Execute    bool     `json:"execute"` // 旧版 get_skill_script 的执行开关,现由 run_skill_script 负责
+	Args       []string `json:"args"`
+}
+
+// resolveScript 校验技能与脚本登记并返回脚本路径;msg 非空时是应喂回模型的 JSON 错误。
+func (s *Skills) resolveScript(in scriptArgs) (sk Skill, path, msg string, err error) {
 	sk, ok := s.byName[in.SkillName]
 	if !ok {
-		return jsonResult(map[string]any{"error": fmt.Sprintf("技能 %q 不存在", in.SkillName), "available_skills": s.order})
+		msg, err = jsonResult(map[string]any{"error": fmt.Sprintf("技能 %q 不存在", in.SkillName), "available_skills": s.order})
+		return
 	}
 	if !contains(sk.Scripts, in.ScriptPath) {
-		return jsonResult(map[string]any{"error": fmt.Sprintf("脚本 %q 不在技能 %q 中", in.ScriptPath, sk.Name), "available_scripts": sk.Scripts})
+		msg, err = jsonResult(map[string]any{"error": fmt.Sprintf("脚本 %q 不在技能 %q 中", in.ScriptPath, sk.Name), "available_scripts": sk.Scripts})
+		return
 	}
-	path, err := safeJoin(filepath.Join(sk.SourcePath, "scripts"), in.ScriptPath)
-	if err != nil {
-		return jsonResult(map[string]any{"error": "非法脚本路径"})
+	if path, err = safeJoin(filepath.Join(sk.SourcePath, "scripts"), in.ScriptPath); err != nil {
+		msg, err = jsonResult(map[string]any{"error": "非法脚本路径"})
 	}
-	if !in.Execute {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return jsonResult(map[string]any{"error": fmt.Sprintf("读脚本失败: %v", err)})
+	return
+}
+
+func (s *Skills) getScript(_ context.Context, args json.RawMessage) (string, error) {
+	var in scriptArgs
+	_ = json.Unmarshal(args, &in)
+	sk, path, msg, err := s.resolveScript(in)
+	if msg != "" || err != nil {
+		return msg, err
+	}
+	if in.Execute {
+		if !s.allowExec {
+			return jsonResult(map[string]any{"error": "脚本执行未开启(服务端需 EnableExec);get_skill_script 只能读取内容"})
 		}
-		return jsonResult(map[string]any{"skill_name": sk.Name, "script_path": in.ScriptPath, "content": string(data)})
+		return jsonResult(map[string]any{"error": "get_skill_script 只读取内容;执行脚本请调用 run_skill_script"})
 	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return jsonResult(map[string]any{"error": fmt.Sprintf("读脚本失败: %v", err)})
+	}
+	return jsonResult(map[string]any{"skill_name": sk.Name, "script_path": in.ScriptPath, "content": string(data)})
+}
+
+func (s *Skills) runScript(ctx context.Context, args json.RawMessage) (string, error) {
+	var in scriptArgs
+	_ = json.Unmarshal(args, &in)
 	if !s.allowExec {
-		return jsonResult(map[string]any{"error": "脚本执行未开启(服务端需 EnableExec);可改用 execute=false 读取内容"})
+		return jsonResult(map[string]any{"error": "脚本执行未开启(服务端需 EnableExec)"})
+	}
+	sk, path, msg, err := s.resolveScript(in)
+	if msg != "" || err != nil {
+		return msg, err
 	}
 	cctx, cancel := context.WithTimeout(ctx, s.execTimeout)
 	defer cancel()

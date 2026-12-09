@@ -58,6 +58,9 @@ func TestSemanticSearch(t *testing.T) {
 	if !found {
 		t.Fatalf("hits=%+v", hits)
 	}
+	if hits[0].Score == 0 {
+		t.Fatal("Search 应填入向量相关度 Score")
+	}
 	if err := store.Delete(ctx, a.ID); err != nil {
 		t.Fatal(err)
 	}

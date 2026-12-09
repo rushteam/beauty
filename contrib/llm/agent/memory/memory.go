@@ -23,6 +23,7 @@ type Item struct {
 	Content   string            `json:"content"`
 	Meta      map[string]string `json:"meta,omitempty"`
 	CreatedAt time.Time         `json:"created_at"`
+	Score     float64           `json:"score,omitempty"` // Search 的相关度,越大越相关;实现可不填
 }
 
 // Store 持久化记忆。Search 按实现定义相关性(内存版=子串包含)。

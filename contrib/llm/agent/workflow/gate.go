@@ -24,8 +24,16 @@ type Answer struct {
 // Interrupt 描述工作流停在哪个节点、等待什么答复。
 type Interrupt struct {
 	Node   NodeID          `json:"node"`
+	Path   []NodeID        `json:"path,omitempty"` // 嵌套子工作流时从外到内的节点路径;直接 Await 时为空
 	Prompt string          `json:"prompt"`
 	Data   json.RawMessage `json:"data,omitempty"` // 给审批人看的材料
+}
+
+func (it Interrupt) path() []NodeID {
+	if len(it.Path) > 0 {
+		return it.Path
+	}
+	return []NodeID{it.Node}
 }
 
 // InterruptError 由 Await 返回,节点把它原样返回即可让工作流暂停。
@@ -54,10 +62,7 @@ func Await(ctx context.Context, state *State, prompt string, data any) (Answer, 
 	if id == "" {
 		return Answer{}, errors.New("workflow: Await must be called inside a running node")
 	}
-	state.ansMu.RLock()
-	ans, ok := state.answers[id]
-	state.ansMu.RUnlock()
-	if ok {
+	if ans, ok := state.answer(id); ok {
 		return ans, nil
 	}
 	var raw json.RawMessage
@@ -92,6 +97,13 @@ func ApprovalNode(prompt string, material func(*State) any) NodeFunc {
 		}
 		return "approved", nil
 	}
+}
+
+func (s *State) answer(node NodeID) (Answer, bool) {
+	s.ansMu.RLock()
+	defer s.ansMu.RUnlock()
+	a, ok := s.answers[node]
+	return a, ok
 }
 
 func (s *State) setAnswer(node NodeID, a Answer) {

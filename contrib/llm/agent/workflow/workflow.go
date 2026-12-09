@@ -72,6 +72,7 @@ type Edge struct {
 // State 是产生时刻的快照,之后的执行不会改动它;整个 Checkpoint 可 JSON 编码后持久化,
 // 在任意进程交给 Engine.Resume 继续执行。
 type Checkpoint struct {
+	RunID       string          `json:"run_id"`
 	WorkflowID  string          `json:"workflow_id"`
 	Fingerprint string          `json:"fingerprint"` // 产生检查点时的 Workflow.Fingerprint,Resume 时校验
 	CurrentNode NodeID          `json:"current_node"`
@@ -113,6 +114,12 @@ func (s *State) Set(key string, value any) {
 	s.valMu.Lock()
 	defer s.valMu.Unlock()
 	s.values[key] = value
+}
+
+func (s *State) del(key string) {
+	s.valMu.Lock()
+	defer s.valMu.Unlock()
+	delete(s.values, key)
 }
 
 // Get 获取值。
@@ -385,6 +392,10 @@ type Engine struct {
 	maxFanOut    int // 扇出并发度上限,<=0 不限制
 	onStep       func(step int, nodeID NodeID)
 	checkpointFn func(ctx context.Context, cp *Checkpoint) error
+	store        CheckpointStore
+	autoDelete   bool // 成功结束时 DeleteCheckpoints
+	traceFn      func(ctx context.Context, t NodeTrace)
+	tracer       agent.Tracer
 }
 
 // EngineOption 配置 Engine。
@@ -411,6 +422,31 @@ func WithCheckpointFunc(fn func(ctx context.Context, cp *Checkpoint) error) Engi
 	return func(e *Engine) { e.checkpointFn = fn }
 }
 
+// WithCheckpointStore 把每个检查点(与 WithCheckpointFunc 同一时机)追加保存到 store,
+// 之后可用 ResumeRun 按 runID 恢复,或 ListCheckpoints 取任意历史检查点交给 Resume 重跑。
+// 保存失败会终止本次执行。
+func WithCheckpointStore(s CheckpointStore) EngineOption {
+	return func(e *Engine) { e.store = s }
+}
+
+// WithAutoDeleteCheckpoints 在工作流成功跑完(产出 Final)后删除该 run 的全部检查点。
+// 停在人工关口、失败或超步数时不删,便于排查与 Resume。需要 WithCheckpointStore。
+func WithAutoDeleteCheckpoints() EngineOption {
+	return func(e *Engine) { e.autoDelete = true }
+}
+
+// RunOption 配置一次 Run。
+type RunOption func(*runConfig)
+
+type runConfig struct {
+	runID string
+}
+
+// WithRunID 指定本次执行的 runID(默认随机生成),用于和业务单号对应。
+func WithRunID(id string) RunOption {
+	return func(c *runConfig) { c.runID = id }
+}
+
 // NewEngine 创建执行引擎。
 func NewEngine(wf *Workflow, opts ...EngineOption) *Engine {
 	e := &Engine{workflow: wf, maxSteps: 100}
@@ -421,8 +457,8 @@ func NewEngine(wf *Workflow, opts ...EngineOption) *Engine {
 }
 
 // Run 同步执行工作流,返回最终输出。
-func (e *Engine) Run(ctx context.Context, req llm.Request) (*llm.Response, error) {
-	return collect(e.RunIter(ctx, req))
+func (e *Engine) Run(ctx context.Context, req llm.Request, opts ...RunOption) (*llm.Response, error) {
+	return collect(e.RunIter(ctx, req, opts...))
 }
 
 // collect 消费事件流;停在人工关口时返回 *InterruptError(含 Checkpoint)。
@@ -442,9 +478,17 @@ func collect(seq iter.Seq2[agent.Event, error]) (*llm.Response, error) {
 	return result, nil
 }
 
-// RunIter 迭代器模式执行工作流,逐步产出事件。
-func (e *Engine) RunIter(ctx context.Context, req llm.Request) iter.Seq2[agent.Event, error] {
+// RunIter 迭代器模式执行工作流,逐步产出事件;每个事件的 RunID 为本次执行的 runID。
+func (e *Engine) RunIter(ctx context.Context, req llm.Request, opts ...RunOption) iter.Seq2[agent.Event, error] {
 	return func(yield func(agent.Event, error) bool) {
+		var cfg runConfig
+		for _, o := range opts {
+			o(&cfg)
+		}
+		if cfg.runID == "" {
+			cfg.runID = newRunID()
+		}
+		yield = withRunID(cfg.runID, yield)
 		state := NewState()
 		for _, m := range req.Messages {
 			state.AppendMessage(m)
@@ -457,7 +501,43 @@ func (e *Engine) RunIter(ctx context.Context, req llm.Request) iter.Seq2[agent.E
 			yield(agent.Event{}, fmt.Errorf("workflow: cannot resolve entry point"))
 			return
 		}
-		e.loop(ctx, &run{state: state, completed: map[NodeID]bool{}, visits: map[NodeID]int{}}, current, yield)
+		e.loop(ctx, &run{id: cfg.runID, state: state, completed: map[NodeID]bool{}, visits: map[NodeID]int{}}, current, yield)
+	}
+}
+
+// ResumeRun 从 WithCheckpointStore 中 runID 的最新检查点继续执行,见 ResumeRunIter。
+func (e *Engine) ResumeRun(ctx context.Context, runID string, opts ...ResumeOption) (*llm.Response, error) {
+	return collect(e.ResumeRunIter(ctx, runID, opts...))
+}
+
+// ResumeRunIter 从 WithCheckpointStore 中 runID 的最新检查点继续执行。
+// 没有配置存储时报错;run 没有检查点时返回 ErrNoCheckpoint。
+func (e *Engine) ResumeRunIter(ctx context.Context, runID string, opts ...ResumeOption) iter.Seq2[agent.Event, error] {
+	return func(yield func(agent.Event, error) bool) {
+		if e.store == nil {
+			yield(agent.Event{RunID: runID}, errors.New("workflow: ResumeRun requires WithCheckpointStore"))
+			return
+		}
+		cp, err := e.store.LatestCheckpoint(ctx, runID)
+		if err != nil {
+			yield(agent.Event{RunID: runID}, fmt.Errorf("workflow: load checkpoint of run %q: %w", runID, err))
+			return
+		}
+		if cp.RunID == "" {
+			cp.RunID = runID
+		}
+		for ev, err := range e.ResumeIter(ctx, cp, opts...) {
+			if !yield(ev, err) {
+				return
+			}
+		}
+	}
+}
+
+func withRunID(runID string, yield func(agent.Event, error) bool) func(agent.Event, error) bool {
+	return func(ev agent.Event, err error) bool {
+		ev.RunID = runID
+		return yield(ev, err)
 	}
 }
 
@@ -486,7 +566,12 @@ func (e *Engine) ResumeIter(ctx context.Context, cp *Checkpoint, opts ...ResumeO
 		for _, o := range opts {
 			o(&cfg)
 		}
-		r := &run{state: cp.State.Snapshot(), completed: maps.Clone(cp.Completed), visits: maps.Clone(cp.Visits), step: cp.StepCount}
+		runID := cp.RunID
+		if runID == "" {
+			runID = newRunID()
+		}
+		yield = withRunID(runID, yield)
+		r := &run{id: runID, state: cp.State.Snapshot(), completed: maps.Clone(cp.Completed), visits: maps.Clone(cp.Visits), step: cp.StepCount}
 		if r.completed == nil {
 			r.completed = map[NodeID]bool{}
 		}
@@ -502,6 +587,7 @@ func (e *Engine) ResumeIter(ctx context.Context, cp *Checkpoint, opts ...ResumeO
 			e.loop(ctx, r, cp.Interrupt.Node, yield)
 			return
 		}
+		ctx = context.WithValue(ctx, runKey{}, runID)
 		next, err := e.resolveNext(ctx, cp.CurrentNode, cp.RouteKey, r.state, &r.step, yield)
 		if err != nil {
 			yield(agent.Event{}, err)
@@ -513,6 +599,7 @@ func (e *Engine) ResumeIter(ctx context.Context, cp *Checkpoint, opts ...ResumeO
 
 func (e *Engine) checkpoint(r *run, current NodeID, routeKey string, it *Interrupt) *Checkpoint {
 	return &Checkpoint{
+		RunID:       r.id,
 		WorkflowID:  e.workflow.ID,
 		Fingerprint: e.workflow.fingerprint,
 		CurrentNode: current,
@@ -527,13 +614,30 @@ func (e *Engine) checkpoint(r *run, current NodeID, routeKey string, it *Interru
 
 // run 是一次执行的可变进度。
 type run struct {
+	id        string
 	state     *State
 	completed map[NodeID]bool
 	visits    map[NodeID]int
 	step      int
 }
 
+// persist 把检查点交给回调与存储。
+func (e *Engine) persist(ctx context.Context, cp *Checkpoint) error {
+	if e.checkpointFn != nil {
+		if err := e.checkpointFn(ctx, cp); err != nil {
+			return fmt.Errorf("workflow: checkpoint: %w", err)
+		}
+	}
+	if e.store != nil {
+		if err := e.store.SaveCheckpoint(ctx, cp.RunID, cp); err != nil {
+			return fmt.Errorf("workflow: save checkpoint: %w", err)
+		}
+	}
+	return nil
+}
+
 func (e *Engine) loop(ctx context.Context, r *run, current NodeID, yield func(agent.Event, error) bool) {
+	ctx = context.WithValue(ctx, runKey{}, r.id)
 	for current != EndNode && r.step < e.maxSteps {
 		if err := ctx.Err(); err != nil {
 			yield(agent.Event{}, err)
@@ -556,18 +660,16 @@ func (e *Engine) loop(ctx context.Context, r *run, current NodeID, yield func(ag
 			e.onStep(r.step, current)
 		}
 
-		routeKey, err := callNode(ctx, node, r.state)
+		routeKey, err := e.callNode(ctx, node, r.state, r.step, false)
 		if ie, ok := errors.AsType[*InterruptError](err); ok {
 			// 暂停不计入步数与执行轮数:Resume 时该节点重新执行一次。
 			r.step--
 			r.visits[current]--
 			cp := e.checkpoint(r, current, "", &ie.Interrupt)
 			ie.Checkpoint = cp
-			if e.checkpointFn != nil {
-				if err := e.checkpointFn(ctx, cp); err != nil {
-					yield(agent.Event{}, fmt.Errorf("workflow: checkpoint: %w", err))
-					return
-				}
+			if err := e.persist(ctx, cp); err != nil {
+				yield(agent.Event{}, err)
+				return
 			}
 			yield(agent.Event{
 				Type:      agent.EventPaused,
@@ -610,9 +712,9 @@ func (e *Engine) loop(ctx context.Context, r *run, current NodeID, yield func(ag
 			return
 		}
 
-		if e.checkpointFn != nil {
-			if err := e.checkpointFn(ctx, e.checkpoint(r, current, routeKey, nil)); err != nil {
-				yield(agent.Event{}, fmt.Errorf("workflow: checkpoint: %w", err))
+		if e.checkpointFn != nil || e.store != nil {
+			if err := e.persist(ctx, e.checkpoint(r, current, routeKey, nil)); err != nil {
+				yield(agent.Event{}, err)
 				return
 			}
 		}
@@ -633,6 +735,9 @@ func (e *Engine) loop(ctx context.Context, r *run, current NodeID, yield func(ag
 	output := r.state.Output()
 	if output == nil {
 		output = &llm.Response{Content: "workflow completed"}
+	}
+	if e.autoDelete && e.store != nil && r.id != "" {
+		_ = e.store.DeleteCheckpoints(ctx, r.id)
 	}
 	yield(agent.Event{Type: agent.EventFinal, Response: output}, nil)
 }
@@ -678,6 +783,7 @@ func (e *Engine) executeFanOut(ctx context.Context, state *State, edge Edge, ste
 		sem = make(chan struct{}, e.maxFanOut)
 	}
 
+	srcStep := *step
 	var wg sync.WaitGroup
 	for i, target := range edge.FanOut {
 		if sem != nil {
@@ -694,7 +800,7 @@ func (e *Engine) executeFanOut(ctx context.Context, state *State, edge Edge, ste
 				errs[i] = fmt.Errorf("workflow: fan-out unknown node %q", target)
 				return
 			}
-			_, err := callNode(ctx, node, state)
+			_, err := e.callNode(ctx, node, state, srcStep, true)
 			if ie, ok := errors.AsType[*InterruptError](err); ok {
 				err = fmt.Errorf("workflow: fan-out branch %q cannot await (%s)", target, ie.Interrupt.Prompt)
 			}

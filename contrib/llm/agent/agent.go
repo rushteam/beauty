@@ -383,6 +383,11 @@ type Runner struct {
 	// nestedResume 保存 AgentAsTool 等冒泡暂停时的子 Continue 回调(进程内,不入 Store)。
 	nestedResume sync.Map // runID → func(ctx, []Resolution, ...Option) iter.Seq2[Event, error]
 
+	// contextTools 保存本轮 ContextProvider 注入的工具(进程内,不入 Store)。
+	// Continue 时挂回,保留闭包状态(如 RAG 引用编号);终态或删快照时清除。
+	// 跨进程恢复时若没有缓存,会重新 Invoking 只取工具(不重复注入消息)。
+	contextTools sync.Map // runID → []Tool
+
 	// storeOnce 保护 Store 的懒初始化:同一个 *Runner 可被 BestOfN/Parallel 等并发复用,
 	// 多个 goroutine 可能同时首次调用 Run/Continue,若不加同步会在 Store 字段上产生数据竞争。
 	storeOnce sync.Once

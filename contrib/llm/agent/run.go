@@ -57,7 +57,16 @@ func (r *Runner) Continue(ctx context.Context, runID string, resolutions []Resol
 			return
 		}
 		defer release()
+		tools, err = r.attachContextTools(leaseCtx, runID, tools)
+		if err != nil {
+			release()
+			yield(Event{Type: EventError, RunID: runID, Err: err, AgentName: r.Name, TriggerType: tt, TriggerID: tid}, err)
+			return
+		}
 		out := r.continueLoop(leaseCtx, runID, resolutions, emit, tools, maxSteps)
+		if out.Status != StatusPaused {
+			r.forgetContextTools(runID)
+		}
 		release() // 先释放再产出终态事件:调用方可能在循环体内立即 Continue 该 run
 		if out.Status == StatusError {
 			if cause := leaseStopCause(ctx, leaseCtx); cause != nil {
@@ -97,6 +106,7 @@ func (r *Runner) coreRunFunc() AgentRunFunc {
 			if len(extraTools) > 0 {
 				tools = append(append([]Tool(nil), r.Tools...), extraTools...)
 			}
+			var ctxTools []Tool
 
 			if r.HistoryProv != nil {
 				msgs, sysExtra, err := r.HistoryProv.Invoking(ctx, r.sessionID(ctx))
@@ -114,7 +124,7 @@ func (r *Runner) coreRunFunc() AgentRunFunc {
 			}
 
 			for _, cp := range r.ContextProvs {
-				msgs, ctxTools, err := cp.Invoking(ctx, &req)
+				msgs, more, err := cp.Invoking(ctx, &req)
 				if err != nil {
 					yield(Event{}, err)
 					return
@@ -123,12 +133,14 @@ func (r *Runner) coreRunFunc() AgentRunFunc {
 					marked := llm.MarkSource(msgs, llm.SourceContext)
 					req.Messages = append(req.Messages, marked...)
 				}
-				if len(ctxTools) > 0 {
-					tools = append(tools, ctxTools...)
-				}
+				ctxTools = append(ctxTools, more...)
+			}
+			if len(ctxTools) > 0 {
+				tools = append(tools, ctxTools...)
 			}
 
 			runID := newRunID()
+			r.rememberContextTools(runID, ctxTools)
 			frame := checkpoint.FrameFrom(ctx)
 			frame.RunID = runID
 			if frame.AgentName == "" {
@@ -157,6 +169,9 @@ func (r *Runner) coreRunFunc() AgentRunFunc {
 				if cause := leaseStopCause(ctx, leaseCtx); cause != nil {
 					outcome.Err = fmt.Errorf("agent: run %q stopped: %w", runID, errors.Join(cause, outcome.Err))
 				}
+			}
+			if outcome.Status != StatusPaused {
+				r.forgetContextTools(runID)
 			}
 
 			for _, cp := range r.ContextProvs {
@@ -608,4 +623,54 @@ func collectMemberContinue(ctx context.Context, a Agent, runID string, resolutio
 		}
 	}
 	return outcomeError(runID, nil, nil, errors.New("agent: continue ended without terminal event"))
+}
+
+// rememberContextTools 记下本轮 ContextProvider 注入的工具,供同进程 Continue 挂回。
+func (r *Runner) rememberContextTools(runID string, tools []Tool) {
+	if runID == "" || len(tools) == 0 {
+		return
+	}
+	cp := make([]Tool, len(tools))
+	copy(cp, tools)
+	r.contextTools.Store(runID, cp)
+}
+
+func (r *Runner) forgetContextTools(runID string) {
+	if runID != "" {
+		r.contextTools.Delete(runID)
+	}
+}
+
+// attachContextTools 在 Continue 时挂回 ContextProvider 工具。
+// 同进程优先用暂停时缓存的实例(保留闭包状态,如 RAG 引用编号);
+// 跨进程没有缓存时重新 Invoking,只取工具、丢弃消息,避免重复注入上下文。
+func (r *Runner) attachContextTools(ctx context.Context, runID string, tools []Tool) ([]Tool, error) {
+	if v, ok := r.contextTools.Load(runID); ok {
+		return append(tools, v.([]Tool)...), nil
+	}
+	if len(r.ContextProvs) == 0 {
+		return tools, nil
+	}
+	snap, err := r.loadSnapshot(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	req := llm.Request{}
+	if snap != nil {
+		req = snap.Request
+		if len(req.Messages) == 0 {
+			req.Messages = snap.Messages
+		}
+	}
+	var ctxTools []Tool
+	for _, cp := range r.ContextProvs {
+		reqCopy := req
+		_, more, err := cp.Invoking(ctx, &reqCopy)
+		if err != nil {
+			return nil, fmt.Errorf("agent: restore context tools: %w", err)
+		}
+		ctxTools = append(ctxTools, more...)
+	}
+	r.rememberContextTools(runID, ctxTools)
+	return append(tools, ctxTools...), nil
 }

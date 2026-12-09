@@ -58,18 +58,22 @@ r := &agent.Runner{
 |----|------|
 | `SystemPrompt()` | 仅 `name` / `description` / `location`,标签 `<available_skills>` |
 | `get_skill_instructions` | 按需拉正文 + scripts/references 清单 |
-| `get_skill_reference` / `get_skill_script` | 再按需读文件或执行 |
+| `get_skill_reference` / `get_skill_script` | 再按需读引用文档或脚本内容 |
+| `run_skill_script` | `EnableExec` 后才提供,执行脚本(默认需审批) |
 
 `disable-model-invocation: true` 的技能**不进目录**,但 `Expand(name)` / `get_skill_instructions` 仍可用(斜杠命令场景)。
 
 ## 脚本执行(默认关闭)
 
 ```go
-sk.EnableExec(30 * time.Second)
+sk.EnableExec(30 * time.Second)                 // 提供 run_skill_script,默认 PermitAsk:每次执行暂停待审批
+sk.WithExecPermission(agent.PermitAllow)        // 执行器已是沙箱(如 contrib/wasmagent)时可免审批
 ```
 
-文件访问带路径穿越防护;执行需 `EnableExec`。
+读与执行是两个工具:`get_skill_script` 只读内容,永远不需要审批;`run_skill_script` 执行脚本,
+审批方能看到技能名、脚本路径与参数。只能执行登记在技能 `scripts/` 清单里的脚本,文件访问带路径穿越防护。
+`get_skill_script` 不再接受 `execute=true`(会返回改用 `run_skill_script` 的提示)。
 
 ## 边界
 
-技能内容、给模型哪些技能、要不要允许执行都是 policy。本包只做「加载 + 校验 + 名录 + 三个工具」。
+技能内容、给模型哪些技能、要不要允许执行都是 policy。本包只做「加载 + 校验 + 名录 + 元工具」。

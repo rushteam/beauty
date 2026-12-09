@@ -24,7 +24,8 @@ func Example() {
 	// exec := wasmagent.NewWasmExecutor(rt, wasmagent.WithTimeout(10*time.Second))
 	// skills.Load(...).WithScriptExecutor(exec.Exec).EnableExec(10*time.Second)
 	//
-	// 模型调用 get_skill_script(execute=true) 时会走 exec.Exec(ctx, path, cwd, args)。
+	// 模型调用 run_skill_script 时会走 exec.Exec(ctx, path, cwd, args);沙箱执行可配
+	// WithExecPermission(agent.PermitAllow) 免审批。
 
 	// === 路径 B:ToolFrom 把预编译模块直接包装成 agent.Tool ===
 	wasmBytes := buildGuest("42")

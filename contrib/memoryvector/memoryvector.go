@@ -143,6 +143,7 @@ func (s *Store) Search(ctx context.Context, userID, query string, topK int) ([]m
 			Content:   h.Content,
 			Meta:      meta,
 			CreatedAt: created,
+			Score:     float64(h.Score),
 		})
 		if len(out) >= topK {
 			break

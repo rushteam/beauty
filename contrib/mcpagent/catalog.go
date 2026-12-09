@@ -39,11 +39,12 @@ type Catalog struct {
 	names   []string
 	servers map[string]*mcp.ClientSession
 	cache   map[string][]*mcp.Tool
+	bridge  *bridge
 }
 
-// NewCatalog 创建空目录,用 Add 注册 MCP 会话。
-func NewCatalog() *Catalog {
-	return &Catalog{servers: map[string]*mcp.ClientSession{}, cache: map[string][]*mcp.Tool{}}
+// NewCatalog 创建空目录,用 Add 注册 MCP 会话;opts 决定 mcp_call 结果如何转成文本。
+func NewCatalog(opts ...Option) *Catalog {
+	return &Catalog{servers: map[string]*mcp.ClientSession{}, cache: map[string][]*mcp.Tool{}, bridge: newBridge(opts)}
 }
 
 // Add 以 name 注册一个 MCP 会话。同名重复注册会替换旧会话并清空其工具缓存。
@@ -305,7 +306,7 @@ func (c *Catalog) callTool() agent.Tool {
 			if err != nil {
 				return "", err
 			}
-			return callTool(ctx, sess, in.Tool, in.Arguments)
+			return c.bridge.call(ctx, sess, in.Tool, in.Arguments)
 		},
 	}
 }

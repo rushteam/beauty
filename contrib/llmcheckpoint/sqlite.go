@@ -16,11 +16,20 @@ import (
 
 // SQLiteStore 持久化 RunSnapshot 与 checkpoint 事件日志。
 type SQLiteStore struct {
-	db *sql.DB
+	db    *sql.DB
+	maxWF int // 每个 run 保留的工作流检查点数,<=0 不限
+}
+
+// SQLiteOption 配置 SQLiteStore。
+type SQLiteOption func(*SQLiteStore)
+
+// WithSQLiteMaxWorkflowCheckpoints 每个 run 只保留最近 n 个工作流检查点(<=0 不限)。
+func WithSQLiteMaxWorkflowCheckpoints(n int) SQLiteOption {
+	return func(s *SQLiteStore) { s.maxWF = n }
 }
 
 // NewSQLite 打开/创建 path 处的 sqlite 库并建表。path 可用 ":memory:" 做测试。
-func NewSQLite(path string) (*SQLiteStore, error) {
+func NewSQLite(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 	if path == "" {
 		return nil, fmt.Errorf("llmcheckpoint: empty sqlite path")
 	}
@@ -47,11 +56,21 @@ CREATE TABLE IF NOT EXISTS run_leases (
 CREATE TABLE IF NOT EXISTS run_lease_cancels (
   id TEXT PRIMARY KEY,
   token TEXT NOT NULL
-)`); err != nil {
+);
+CREATE TABLE IF NOT EXISTS workflow_checkpoints (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  data BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS workflow_checkpoints_run ON workflow_checkpoints(run_id, seq)`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("llmcheckpoint: migrate: %w", err)
 	}
-	return &SQLiteStore{db: db}, nil
+	st := &SQLiteStore{db: db}
+	for _, o := range opts {
+		o(st)
+	}
+	return st, nil
 }
 
 // Close 关闭底层 DB。

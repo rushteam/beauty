@@ -39,8 +39,48 @@ fmt.Println(resp.Content)
 
 - **`Tools(ctx, sess)`**:列举会话上全部工具并各自桥接;通常建会话后调一次。
 - **`ToolFrom(sess, t)`**:桥接单个工具(需要挑选/改名/包装时用)。
-- 入参 schema 取自 MCP 工具的 `InputSchema`;调用转发到 `sess.CallTool`,聚合文本内容块为结果。
+- 入参 schema 取自 MCP 工具的 `InputSchema`;调用转发到 `sess.CallTool`,内容块逐个转成文本、换行连接。
   MCP 报错(`IsError`/传输错误)转成 Go error —— 交给 `Runner` 会作为错误文本喂回,让模型自愈。
+
+### 非文本结果
+
+agent 的工具结果是文本,非文本内容块默认转成描述而不是丢弃:图片/音频为 `[image: image/png, 2048 bytes]`,
+资源链接为 `[resource: 名称 <uri>] 描述`,内嵌文本资源直接给出内容;没有文本块时用 `StructuredContent` 的 JSON。
+
+```go
+tools, _ := mcpagent.Tools(ctx, sess,
+    // 图片存对象存储,给模型一个可引用的地址(返回空串用默认描述)
+    mcpagent.WithContentHandler(func(ctx context.Context, tool string, c mcp.Content) (string, error) {
+        if img, ok := c.(*sdk.ImageContent); ok {
+            return blobs.Put(ctx, img.Data, img.MIMEType)
+        }
+        return "", nil
+    }),
+    // 原始结果(含图片)直接推给前端展示
+    mcpagent.WithOnResult(func(ctx context.Context, tool string, res *mcp.CallToolResult) { ui.Push(ctx, res) }),
+)
+```
+
+`NewCatalog(opts...)` 与 `ToolFrom(sess, t, opts...)` 接受同样的选项。
+
+## 把 agent 暴露成 MCP 工具(`ServeAgent`)
+
+反方向:任意 `agent.Agent`(Runner、Chain、Team、`workflow.Engine.AsAgent`…)注册为 MCP server 上的工具,
+供 Claude、IDE 或其它 agent 调用。入参 `{"input": "..."}`,结果为最终回复;每次调用是独立运行。
+
+```go
+srv := mcp.NewServer("assistants", "1.0.0")
+mcpagent.ServeAgent(srv, runner,
+    mcpagent.WithRequest(func(ctx context.Context, in string) llm.Request {
+        return llm.Request{Model: "gpt-4o", Messages: []llm.Message{{Role: llm.User, Content: in}}}
+    }),
+    mcpagent.WithAutoResolve(policy, 0)) // 可选:暂停(工具审批)时自动决议
+mux.Handle("/mcp", mcp.HTTPHandler(srv))
+```
+
+工具名/描述默认取 `agent.Info()`(`WithToolName`/`WithToolDescription` 覆盖)。客户端带 progress token 时,
+agent 每完成一次工具调用发一条进度通知。agent 出错,或暂停且没有 `WithAutoResolve`(或决议为空)时返回 `IsError` 结果,
+说明卡在哪个工具调用上。
 
 ## 按需发现(`Catalog`)
 
@@ -68,7 +108,7 @@ r := &agent.Runner{Client: cli, Tools: cat.Tools()}
 ## 边界
 
 选连哪个 server、鉴权、给模型哪些工具、要不要人工审批都是 policy。本包只做
-"列举 + 名称/入参透传 + 调用转发 + 文本结果聚合",不掺业务,也不内置任何工具。
+"列举 + 名称/入参透传 + 调用转发 + 结果转文本"与"agent → MCP 工具"的接线,不掺业务,也不内置任何工具。
 
 > **版本**:本模块同时用到 `llm`(含 `llm/agent` 与工具调用)与 `mcp`,`go.mod` 里用
 > `replace` 指向本地两模块联调;发布前去掉 `replace` 并把 `require` 指向已发布 tag。

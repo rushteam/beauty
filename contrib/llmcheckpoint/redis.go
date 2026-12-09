@@ -18,6 +18,7 @@ type RedisStore struct {
 	rdb    redis.UniversalClient
 	prefix string
 	ttl    time.Duration
+	maxWF  int // 每个 run 保留的工作流检查点数,<=0 不限
 }
 
 // RedisOption 配置 RedisStore。
@@ -31,6 +32,11 @@ func WithKeyPrefix(p string) RedisOption {
 // WithTTL 设置 TTL(<=0 不过期)。
 func WithTTL(d time.Duration) RedisOption {
 	return func(s *RedisStore) { s.ttl = d }
+}
+
+// WithMaxWorkflowCheckpoints 每个 run 只保留最近 n 个工作流检查点(<=0 不限),见 workflow.CheckpointStore。
+func WithMaxWorkflowCheckpoints(n int) RedisOption {
+	return func(s *RedisStore) { s.maxWF = n }
 }
 
 // NewRedis 用已有 go-redis 客户端创建 CheckpointStore。

@@ -98,11 +98,11 @@ func (s *State) clearFailure(node NodeID) {
 }
 
 // callNode 执行节点,按 FailurePolicy 原地重试。等待人工答复(InterruptError)不重试。
-func callNode(ctx context.Context, node *Node, state *State) (string, error) {
+func (e *Engine) callNode(ctx context.Context, node *Node, state *State, step int, branch bool) (string, error) {
 	ctx = withNode(ctx, node.ID)
 	p := node.Policy
 	for attempt := 0; ; attempt++ {
-		key, err := node.Func(ctx, state)
+		key, err := e.attempt(ctx, node, state, NodeTrace{Step: step, Attempt: attempt + 1, Branch: branch})
 		var ie *InterruptError
 		if err == nil || errors.As(err, &ie) || attempt >= p.Retries || ctx.Err() != nil || (p.RetryIf != nil && !p.RetryIf(err)) {
 			return key, err

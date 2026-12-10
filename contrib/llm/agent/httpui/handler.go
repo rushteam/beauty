@@ -5,8 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
+	"iter"
 	"net/http"
+	"time"
 
 	"github.com/rushteam/beauty/contrib/llm"
 	"github.com/rushteam/beauty/contrib/llm/agent"
@@ -43,7 +44,8 @@ type ContinueRequest struct {
 // ServeHTTP 路由:
 //   - POST /run       → Run SSE
 //   - POST /continue  → Continue SSE
-//   - GET  /events?run_id= → 回放已持久化 checkpoint 事件(SSE)
+//   - GET  /events        → SSE 回放或订阅
+//   - GET  /events/page   → 历史 JSON 分页
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/run":
@@ -52,6 +54,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveContinue(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/events":
 		h.serveReplay(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/events/page":
+		h.serveEventPage(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -84,53 +88,82 @@ func (h *Handler) serveContinue(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Handler) serveReplay(w http.ResponseWriter, r *http.Request) {
-	runID := r.URL.Query().Get("run_id")
-	if runID == "" {
-		http.Error(w, "run_id query required", http.StatusBadRequest)
-		return
-	}
-	events, err := agent.LoadUIEventsFromStore(r.Context(), h.Store, runID)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if err := WriteEventsSSE(w, events); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-	}
-}
-
 // StreamAgentRun 执行 Run 并把事件写成 SSE。
 func StreamAgentRun(ctx context.Context, w http.ResponseWriter, a agent.Agent, name string, store agent.RunStore, req llm.Request) error {
-	fl, err := prepareSSE(w)
-	if err != nil {
-		return err
-	}
-	frame := checkpoint.Frame{AgentName: name}
-	for ev, err := range a.Run(ctx, req) {
-		if err != nil {
-			return writeAgentEvent(ctx, w, fl, store, frame, agent.Event{Type: agent.EventError, Err: err})
-		}
-		if werr := writeAgentEvent(ctx, w, fl, store, frame, ev); werr != nil {
-			return werr
-		}
-	}
-	return nil
+	return streamAgent(ctx, w, name, store, func(runCtx context.Context) iter.Seq2[agent.Event, error] {
+		return a.Run(runCtx, req)
+	})
 }
 
 // StreamAgentContinue 执行 Continue 并把事件写成 SSE。
 func StreamAgentContinue(ctx context.Context, w http.ResponseWriter, a agent.Agent, name string, store agent.RunStore, runID string, resolutions []agent.Resolution) error {
-	fl, err := prepareSSE(w)
+	return streamAgent(ctx, w, name, store, func(runCtx context.Context) iter.Seq2[agent.Event, error] {
+		return a.Continue(runCtx, runID, resolutions)
+	})
+}
+
+func streamAgent(ctx context.Context, w http.ResponseWriter, name string, store agent.RunStore, run func(context.Context) iter.Seq2[agent.Event, error]) error {
+	_, err := prepareSSE(w)
 	if err != nil {
 		return err
 	}
-	frame := checkpoint.Frame{AgentName: name}
-	for ev, err := range a.Continue(ctx, runID, resolutions) {
-		if err != nil {
-			return writeAgentEvent(ctx, w, fl, store, frame, agent.Event{Type: agent.EventError, Err: err})
+	log, durable := store.(checkpoint.EventLog)
+	runCtx := ctx
+	if durable {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if werr := writeAgentEvent(ctx, w, fl, store, frame, ev); werr != nil {
-			return werr
+		runCtx = context.WithoutCancel(ctx)
+		if deadline, ok := ctx.Deadline(); ok {
+			var cancel context.CancelFunc
+			runCtx, cancel = context.WithDeadline(runCtx, deadline)
+			defer cancel()
+		}
+	}
+	controller := http.NewResponseController(w)
+	frame := checkpoint.Frame{AgentName: name}
+	connected := true
+	for ev, runErr := range run(runCtx) {
+		if runErr != nil {
+			ev.Type, ev.Err = agent.EventError, runErr
+		}
+		previousID := frame.RunID
+		if ev.RunID != "" {
+			frame.RunID = ev.RunID
+		} else {
+			ev.RunID = frame.RunID
+		}
+		ce, recorded := ev.RecordedCheckpoint(log)
+		if !recorded {
+			ce = agent.AgentEventToCheckpoint(ev, frame)
+		}
+		if durable && !recorded && ce.RunID != "" && (runErr == nil || previousID == ce.RunID) {
+			writeCtx := runCtx
+			if runCtx.Err() != nil {
+				var cancel context.CancelFunc
+				writeCtx, cancel = context.WithTimeout(context.WithoutCancel(runCtx), 5*time.Second)
+				ce.Sequence, err = checkpoint.AppendSequenced(writeCtx, log, ce.RunID, ce)
+				cancel()
+			} else {
+				ce.Sequence, err = checkpoint.AppendSequenced(writeCtx, log, ce.RunID, ce)
+			}
+			if err != nil {
+				return fmt.Errorf("httpui: append checkpoint event: %w", err)
+			}
+		}
+		if connected && (ctx.Err() == nil || !durable) {
+			if err = checkpoint.WriteSSE(w, ce); err == nil {
+				err = controller.Flush()
+			}
+			if err != nil {
+				if !durable {
+					return err
+				}
+				connected = false
+			}
+		}
+		if runErr != nil {
+			return nil
 		}
 	}
 	return nil
@@ -160,26 +193,4 @@ func prepareSSE(w http.ResponseWriter) (http.Flusher, error) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	return fl, nil
-}
-
-func writeAgentEvent(ctx context.Context, w io.Writer, fl http.Flusher, store agent.RunStore, frame checkpoint.Frame, ev agent.Event) error {
-	if ev.AgentName != "" {
-		frame.AgentName = ev.AgentName
-	}
-	if ev.RunID != "" {
-		frame.RunID = ev.RunID
-	}
-	ce := agent.AgentEventToCheckpoint(ev, frame)
-	if store != nil && ce.RunID != "" {
-		if log, ok := store.(checkpoint.EventLog); ok {
-			if err := log.AppendEvents(ctx, ce.RunID, ce); err != nil {
-				return fmt.Errorf("httpui: append checkpoint event: %w", err)
-			}
-		}
-	}
-	if err := checkpoint.WriteSSE(w, ce); err != nil {
-		return err
-	}
-	fl.Flush()
-	return nil
 }

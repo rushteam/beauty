@@ -107,13 +107,14 @@ func (p *Parallel) Run(ctx context.Context, req llm.Request, opts ...Option) ite
 		wg.Wait()
 
 		out := p.collect(ctx, runID, req, outs)
+		out = p.cp().recordFailure(ctx, out)
 		switch out.Status {
 		case StatusDone:
-			yield(Event{Type: EventFinal, AgentName: p.Name, Response: out.Response, RunID: out.RunID}, nil)
+			yield(out.withCheckpoint(Event{Type: EventFinal, AgentName: p.Name, Response: out.Response, RunID: out.RunID}), nil)
 		case StatusPaused:
-			yield(Event{Type: EventPaused, AgentName: p.Name, Response: out.Response, RunID: out.RunID, Requirements: out.Requirements}, nil)
+			yield(out.withCheckpoint(Event{Type: EventPaused, AgentName: p.Name, Response: out.Response, RunID: out.RunID, Requirements: out.Requirements}), nil)
 		default:
-			yield(Event{Type: EventError, AgentName: p.Name, Response: out.Response, RunID: out.RunID, Err: out.Err}, out.Err)
+			yield(out.withCheckpoint(Event{Type: EventError, AgentName: p.Name, Response: out.Response, RunID: out.RunID, Err: out.Err}), out.Err)
 		}
 	}
 }
@@ -173,8 +174,7 @@ func (p *Parallel) collect(ctx context.Context, runID string, req llm.Request, o
 		if firstPaused != nil {
 			resp = firstPaused.Response
 		}
-		cp.Paused(ctx, runID, 0, resp, reqs, "", "")
-		return outcomePaused(runID, resp, nil, reqs)
+		return cp.recordOutcome(ctx, outcomePaused(runID, resp, nil, reqs), 0, "", "")
 	}
 
 	if len(done) == 0 {
@@ -196,8 +196,7 @@ func (p *Parallel) collect(ctx context.Context, runID string, req llm.Request, o
 	if err != nil {
 		return outcomeError(runID, nil, nil, fmt.Errorf("agent: Parallel combine: %w", err))
 	}
-	cp.Completed(ctx, runID)
-	return outcomeDone(runID, resp, nil)
+	return cp.recordOutcome(ctx, outcomeDone(runID, resp, nil), 0, "", "")
 }
 
 func (p *Parallel) storeBranch(runID string, i int, a Agent, childID string) {
@@ -211,19 +210,18 @@ func (p *Parallel) Continue(ctx context.Context, runID string, resolutions []Res
 		out := p.continueSync(ctx, runID, resolutions, opts...)
 		switch out.Status {
 		case StatusDone:
-			yield(Event{Type: EventFinal, AgentName: p.Name, Response: out.Response, RunID: out.RunID}, nil)
+			yield(out.withCheckpoint(Event{Type: EventFinal, AgentName: p.Name, Response: out.Response, RunID: out.RunID}), nil)
 		case StatusPaused:
-			yield(Event{Type: EventPaused, AgentName: p.Name, Response: out.Response, RunID: out.RunID, Requirements: out.Requirements}, nil)
+			yield(out.withCheckpoint(Event{Type: EventPaused, AgentName: p.Name, Response: out.Response, RunID: out.RunID, Requirements: out.Requirements}), nil)
 		default:
-			yield(Event{Type: EventError, AgentName: p.Name, Response: out.Response, RunID: out.RunID, Err: out.Err}, out.Err)
+			yield(out.withCheckpoint(Event{Type: EventError, AgentName: p.Name, Response: out.Response, RunID: out.RunID, Err: out.Err}), out.Err)
 		}
 	}
 }
 
-func (p *Parallel) continueSync(ctx context.Context, runID string, resolutions []Resolution, opts ...Option) RunOutcome {
+func (p *Parallel) continueSync(ctx context.Context, runID string, resolutions []Resolution, opts ...Option) (result RunOutcome) {
 	p.ensureStore()
 	cp := p.cp()
-	cp.Resumed(ctx, runID)
 	snap, err := loadSnapshotFromStore(ctx, p.Store, runID)
 	if err != nil {
 		return outcomeError(runID, nil, nil, err)
@@ -236,6 +234,8 @@ func (p *Parallel) continueSync(ctx context.Context, runID string, resolutions [
 		return outcomeError(runID, nil, nil, fmt.Errorf("agent: parallel resume lost for %q", runID))
 	}
 	branches := rv.(*sync.Map)
+	cp.Resumed(ctx, runID)
+	defer func() { result = cp.recordFailure(ctx, result) }()
 
 	done := snap.BranchOutcomes
 	if done == nil {
@@ -284,12 +284,10 @@ func (p *Parallel) continueSync(ctx context.Context, runID string, resolutions [
 		if firstPaused != nil {
 			resp = firstPaused.Response
 		}
-		cp.Paused(ctx, runID, 0, resp, reqs, "", "")
-		return outcomePaused(runID, resp, nil, reqs)
+		return cp.recordOutcome(ctx, outcomePaused(runID, resp, nil, reqs), 0, "", "")
 	}
 
 	p.resumes.Delete(runID)
-	cp.Completed(ctx, runID)
 	_ = p.Store.Delete(ctx, runID)
 
 	resps := make([]*llm.Response, len(p.Agents))
@@ -311,7 +309,7 @@ func (p *Parallel) continueSync(ctx context.Context, runID string, resolutions [
 	if err != nil {
 		return outcomeError(runID, nil, nil, err)
 	}
-	return outcomeDone(runID, resp, nil)
+	return cp.recordOutcome(ctx, outcomeDone(runID, resp, nil), 0, "", "")
 }
 
 func (p *Parallel) streamBranch(ctx context.Context, a Agent, req llm.Request, yield func(Event, error) bool, opts ...Option) RunOutcome {

@@ -13,6 +13,9 @@ rstore, err := llmcheckpoint.NewRedis(redisClient, "llm:run:")
 
 配合 `contrib/llm/agent/httpui` SSE handler 做 HITL 回放。
 
+事件序号按 run 计算，SQLite 和 Redis 在追加时原子分配序号，已有日志可直接分页。
+SQLite 在数据库端取出请求页，Redis 保留原有 JSON 日志格式并在 Go 中取页。
+
 ## 生产建议
 
 - **SQLite**：适合单实例或单个持久卷。它不跨节点共享数据库文件；高可用部署改用外部 SQL 适配器或 Redis。

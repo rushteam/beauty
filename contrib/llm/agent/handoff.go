@@ -127,17 +127,18 @@ func (tm *Team) Run(ctx context.Context, req llm.Request, opts ...Option) iter.S
 		tracker := &handoffTracker{cfg: tm.Config}
 		tm.cp().Started(ctx, runID, req)
 		out := tm.loop(ctx, runID, req, current, req, tracker, true, yield, opts...)
+		out = tm.cp().recordFailure(ctx, out)
 		completing := out.CompletingMember
 		if completing == "" {
 			completing = tm.Name
 		}
 		switch out.Status {
 		case StatusDone:
-			yield(Event{Type: EventFinal, Response: out.Response, RunID: out.RunID, AgentName: completing}, nil)
+			yield(out.withCheckpoint(Event{Type: EventFinal, Response: out.Response, RunID: out.RunID, AgentName: completing}), nil)
 		case StatusPaused:
-			yield(Event{Type: EventPaused, Response: out.Response, RunID: out.RunID, Requirements: out.Requirements, AgentName: tm.Name}, nil)
+			yield(out.withCheckpoint(Event{Type: EventPaused, Response: out.Response, RunID: out.RunID, Requirements: out.Requirements, AgentName: tm.Name}), nil)
 		default:
-			yield(Event{Type: EventError, Response: out.Response, RunID: out.RunID, Err: out.Err, AgentName: tm.Name}, out.Err)
+			yield(out.withCheckpoint(Event{Type: EventError, Response: out.Response, RunID: out.RunID, Err: out.Err, AgentName: tm.Name}), out.Err)
 		}
 	}
 }
@@ -185,12 +186,11 @@ func (tm *Team) loop(ctx context.Context, runID string, base llm.Request, curren
 			if err := saveSnapshotWithCheckpoint(ctx, tm.Store, runID, snap); err != nil {
 				return outcomeError(runID, out.Response, out.Messages, err)
 			}
-			cp.Paused(ctx, runID, len(tracker.history), out.Response, reqs, out.RunID, src)
 			tm.resumes.Store(runID, teamResume{
 				member: member, childID: out.RunID, current: current,
 				input: input, tracker: tracker, first: first, base: base,
 			})
-			return outcomePaused(runID, out.Response, out.Messages, reqs)
+			return cp.recordOutcome(ctx, outcomePaused(runID, out.Response, out.Messages, reqs), len(tracker.history), out.RunID, src)
 		case StatusError:
 			return outcomeError(runID, out.Response, out.Messages, out.Err)
 		case StatusDone:
@@ -201,11 +201,10 @@ func (tm *Team) loop(ctx context.Context, runID string, base llm.Request, curren
 
 		target, handoffInput, ok := parseHandoff(respContent(last))
 		if !ok {
-			cp.Completed(ctx, runID)
 			_ = tm.Store.Delete(ctx, runID)
 			out := outcomeDone(runID, last, nil)
 			out.CompletingMember = memberDisplayName(member, current)
-			return out
+			return cp.recordOutcome(ctx, out, 0, "", "")
 		}
 		if _, exists := tm.Members[target]; !exists {
 			return outcomeError(runID, last, nil, fmt.Errorf("agent: team: member %q tried to hand off to unknown member %q", current, target))
@@ -264,24 +263,25 @@ func (tm *Team) Continue(ctx context.Context, runID string, resolutions []Resolu
 		}
 		switch out.Status {
 		case StatusDone:
-			yield(Event{Type: EventFinal, Response: out.Response, RunID: out.RunID, AgentName: completing}, nil)
+			yield(out.withCheckpoint(Event{Type: EventFinal, Response: out.Response, RunID: out.RunID, AgentName: completing}), nil)
 		case StatusPaused:
-			yield(Event{Type: EventPaused, Response: out.Response, RunID: out.RunID, Requirements: out.Requirements, AgentName: tm.Name}, nil)
+			yield(out.withCheckpoint(Event{Type: EventPaused, Response: out.Response, RunID: out.RunID, Requirements: out.Requirements, AgentName: tm.Name}), nil)
 		default:
-			yield(Event{Type: EventError, Response: out.Response, RunID: out.RunID, Err: out.Err, AgentName: tm.Name}, out.Err)
+			yield(out.withCheckpoint(Event{Type: EventError, Response: out.Response, RunID: out.RunID, Err: out.Err, AgentName: tm.Name}), out.Err)
 		}
 	}
 }
 
-func (tm *Team) continueSync(ctx context.Context, runID string, resolutions []Resolution, yield func(Event, error) bool, opts ...Option) RunOutcome {
+func (tm *Team) continueSync(ctx context.Context, runID string, resolutions []Resolution, yield func(Event, error) bool, opts ...Option) (result RunOutcome) {
 	tm.ensureStore()
 	cp := tm.cp()
-	cp.Resumed(ctx, runID)
 	rv, ok := tm.resumes.Load(runID)
 	if !ok {
 		return outcomeError(runID, nil, nil, fmt.Errorf("agent: team unknown runID %q", runID))
 	}
 	tr := rv.(teamResume)
+	cp.Resumed(ctx, runID)
+	defer func() { result = cp.recordFailure(ctx, result) }()
 	out := collectMemberContinue(ctx, tr.member, tr.childID, resolutions, func(e Event) {
 		e.AgentName = memberDisplayName(tr.member, tr.current)
 		yield(e, nil)
@@ -302,12 +302,11 @@ func (tm *Team) continueSync(ctx context.Context, runID string, resolutions []Re
 		if err := saveSnapshotWithCheckpoint(ctx, tm.Store, runID, snap); err != nil {
 			return outcomeError(runID, out.Response, out.Messages, err)
 		}
-		cp.Paused(ctx, runID, len(tr.tracker.history), out.Response, reqs, out.RunID, src)
 		tm.resumes.Store(runID, teamResume{
 			member: tr.member, childID: out.RunID, current: tr.current,
 			input: tr.input, tracker: tr.tracker, first: tr.first, base: tr.base,
 		})
-		return outcomePaused(runID, out.Response, out.Messages, reqs)
+		return cp.recordOutcome(ctx, outcomePaused(runID, out.Response, out.Messages, reqs), len(tr.tracker.history), out.RunID, src)
 	case StatusError:
 		return outcomeError(runID, out.Response, out.Messages, out.Err)
 	case StatusDone:
@@ -315,11 +314,10 @@ func (tm *Team) continueSync(ctx context.Context, runID string, resolutions []Re
 		last := out.Response
 		target, handoffInput, isHandoff := parseHandoff(respContent(last))
 		if !isHandoff {
-			cp.Completed(ctx, runID)
 			_ = tm.Store.Delete(ctx, runID)
 			out := outcomeDone(runID, last, nil)
 			out.CompletingMember = memberDisplayName(tr.member, tr.current)
-			return out
+			return cp.recordOutcome(ctx, out, 0, "", "")
 		}
 		if _, exists := tm.Members[target]; !exists {
 			return outcomeError(runID, last, nil, fmt.Errorf("agent: team: member %q tried to hand off to unknown member %q", tr.current, target))

@@ -13,7 +13,15 @@ import (
 type ToolOption func(*typedToolConfig)
 
 type typedToolConfig struct {
-	permission Permission
+	permission  Permission
+	serialGroup string
+}
+
+// WithToolSerialGroup 将工具调用加入指定的串行组。详见 Tool.SerialGroup。
+func WithToolSerialGroup(group string) ToolOption {
+	return func(c *typedToolConfig) {
+		c.serialGroup = group
+	}
 }
 
 // WithToolPermission 设置工具权限(默认 PermitAllow)。
@@ -72,9 +80,10 @@ func TypedFunc[In, Out any](name, description string, handler func(context.Conte
 	}
 
 	return Tool{
-		Def:        llm.ToolDef{Name: name, Description: description, Parameters: schema},
-		Call:       call,
-		Permission: cfg.permission,
+		Def:         llm.ToolDef{Name: name, Description: description, Parameters: schema},
+		Call:        call,
+		Permission:  cfg.permission,
+		SerialGroup: cfg.serialGroup,
 	}, nil
 }
 

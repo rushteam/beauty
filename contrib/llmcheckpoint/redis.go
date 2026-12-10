@@ -241,26 +241,48 @@ func redisLeaseToken() (string, error) {
 
 // AppendEvents 实现 checkpoint.EventLog。
 func (s *RedisStore) AppendEvents(ctx context.Context, runID string, events ...checkpoint.Event) error {
+	_, err := s.AppendSequenced(ctx, runID, events...)
+	return err
+}
+
+var appendEventsScript = redis.NewScript(`
+local old = redis.call("GET", KEYS[1])
+local count = tonumber(ARGV[2])
+local data = ARGV[1]
+if old then
+    local previous = #cjson.decode(old)
+    count = count + previous
+    if previous > 0 then
+        old = string.gsub(old, "%s+$", "")
+        data = string.sub(old, 1, -2) .. "," .. string.sub(data, 2)
+    end
+end
+if tonumber(ARGV[3]) > 0 then
+    redis.call("PSETEX", KEYS[1], ARGV[3], data)
+else
+    redis.call("SET", KEYS[1], data)
+end
+return count
+`)
+
+// AppendSequenced 在同一个 Redis 操作中追加并分配序号。
+func (s *RedisStore) AppendSequenced(ctx context.Context, runID string, events ...checkpoint.Event) (int, error) {
 	if len(events) == 0 {
-		return nil
+		return s.EventCount(ctx, runID)
 	}
 	key, err := s.eventsKey(runID)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	var prev []checkpoint.Event
-	b, err := s.rdb.Get(ctx, key).Bytes()
-	if err == nil {
-		_ = json.Unmarshal(b, &prev)
-	} else if err != redis.Nil {
-		return err
-	}
-	prev = append(prev, events...)
-	raw, err := json.Marshal(prev)
+	raw, err := json.Marshal(events)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return s.rdb.Set(ctx, key, raw, s.ttl).Err()
+	ttl := s.ttl.Milliseconds()
+	if s.ttl > 0 && ttl == 0 {
+		ttl = 1
+	}
+	return appendEventsScript.Run(ctx, s.rdb, []string{key}, string(raw), len(events), ttl).Int()
 }
 
 // LoadEvents 实现 checkpoint.EventLog。

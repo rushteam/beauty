@@ -39,6 +39,9 @@ type Tool struct {
 	Def        llm.ToolDef
 	Call       func(ctx context.Context, args json.RawMessage) (string, error)
 	Permission Permission
+	// SerialGroup 非空时，同一个 Runner 中共享此组的调用互斥。同一轮内按模型给出的顺序执行。
+	// 空值沿用 Runner.ParallelTools。
+	SerialGroup string
 	// CallPermission 为单次调用给出工具权限。Runner.Policy 仍可收紧结果。
 	CallPermission func(args json.RawMessage) Permission
 	// ApprovalPreview 为人工审批生成预览。Continue 执行前会重新核对。
@@ -110,6 +113,9 @@ type Event struct {
 	AgentName   string
 	TriggerType TriggerType
 	TriggerID   string
+
+	checkpointLog   checkpoint.EventLog
+	checkpointEvent *checkpoint.Event
 }
 
 // Hooks 是分层观测/拦截点。任一回调返回 error 会中止整个 Run。
@@ -330,7 +336,7 @@ type Runner struct {
 	Name           string
 	Description    string
 	Planner        Planner
-	ParallelTools  *bool
+	ParallelTools  *bool // false 时整轮串行；nil 或 true 时仍遵守 Tool.SerialGroup
 	Hooks          Hooks
 	Mailbox        *Mailbox // 统一注入信箱(user 插话 + system 上下文)
 	RepairToolArgs bool
@@ -377,6 +383,9 @@ type Runner struct {
 
 	// sessionApprovals 只在显式标识的会话中生效。
 	sessionApprovals sessionApprovalStore
+
+	// toolGroups 在共享同一 Runner 的并发运行之间维护工具串行组。
+	toolGroups toolSerialGroups
 
 	// Policy 工具准入策略(Allow/Deny/Ask + Mode)。与 Tool.Permission 取更严者;
 	// Ask 接到现有 HITL(Pause/Continue)。Deny 工具不会广告给模型。
@@ -510,11 +519,12 @@ func (r *Runner) pauseNested(ctx context.Context, runID string, req llm.Request,
 	spawnEv.ChildRunID = np.Child.RunID
 	spawnEv.Source = np.Source
 	r.appendCheckpoint(ctx, runID, spawnEv)
-	r.checkpointPaused(ctx, runID, nil, step, resp, reqs)
 	if err := r.saveCheckpoint(ctx, runID, snap); err != nil {
 		return outcomeError(runID, resp, msgs, err)
 	}
-	return outcomePaused(runID, resp, msgs, reqs)
+	out := outcomePaused(runID, resp, msgs, reqs)
+	out.step = step
+	return out
 }
 
 func remapRequirements(reqs []Requirement, source string) []Requirement {
@@ -613,24 +623,41 @@ func (r *Runner) execToolCalls(ctx context.Context, step int, byName map[string]
 		return msgs, nil, nil
 	}
 
-	outs := make([]toolOutcome, len(tcs))
+	outs := make([]*toolOutcome, len(tcs))
+	emitTool := emit
+	if emit != nil {
+		var emitMu sync.Mutex
+		emitTool = func(e Event) {
+			emitMu.Lock()
+			defer emitMu.Unlock()
+			emit(e)
+		}
+	}
 	var wg sync.WaitGroup
-	for i, tc := range tcs {
-		wg.Add(1)
-		go func(i int, tc llm.ToolCall) {
-			defer wg.Done()
-			if err := ctx.Err(); err != nil {
-				outs[i] = toolOutcome{tc: tc, fatal: err}
-				return
+	for _, indices := range toolLanes(byName, tcs) {
+		wg.Go(func() {
+			for _, i := range indices {
+				tc := tcs[i]
+				if err := ctx.Err(); err != nil {
+					outs[i] = &toolOutcome{tc: tc, fatal: err}
+					return
+				}
+				out := r.execOne(ctx, step, byName, tc, ask, byRes, i, emitTool)
+				outs[i] = &out
+				if out.fatal != nil {
+					return
+				}
 			}
-			outs[i] = r.execOne(ctx, step, byName, tc, ask, byRes, i, emit)
-		}(i, tc)
+		})
 	}
 	wg.Wait()
 
 	msgs := make([]llm.Message, 0, len(tcs))
 	var nested *NestedPauseError
 	for i, out := range outs {
+		if out == nil {
+			continue
+		}
 		if out.fatal != nil {
 			var np *NestedPauseError
 			if errors.As(out.fatal, &np) {
@@ -676,6 +703,13 @@ func (r *Runner) execOne(ctx context.Context, step int, byName map[string]Tool, 
 			result := fmt.Sprintf("工具 %q 需要审批(ask)", tc.Name)
 			return toolOutcome{tc: tc, result: result}
 		}
+	}
+	if group := byName[tc.Name].SerialGroup; group != "" {
+		release, err := r.toolGroups.acquire(ctx, group)
+		if err != nil {
+			return toolOutcome{tc: tc, fatal: err}
+		}
+		defer release()
 	}
 	if emit != nil {
 		tc := tc

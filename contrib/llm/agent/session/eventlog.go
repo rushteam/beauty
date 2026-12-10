@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/rushteam/beauty/contrib/llm"
@@ -21,6 +22,7 @@ const (
 	EventInjectContext    SessionEventKind = "inject"
 	EventSummaryGenerated SessionEventKind = "summary"
 	EventSessionForked    SessionEventKind = "fork"
+	EventTurnCompleted    SessionEventKind = "turn_completed"
 )
 
 // SessionEvent 是会话中的一条不可变事件。
@@ -53,7 +55,9 @@ func Replay(events []SessionEvent) (summary string, messages []llm.Message) {
 				messages = append(messages, *ev.Message)
 			}
 		case EventToolResult:
-			if ev.ToolCall != nil {
+			if ev.Message != nil && ev.Message.Role == llm.Tool {
+				messages = append(messages, *ev.Message)
+			} else if ev.ToolCall != nil {
 				messages = append(messages, llm.Message{
 					Role:       llm.Tool,
 					ToolCallID: ev.ToolCall.ID,
@@ -84,17 +88,26 @@ func Fork(ctx context.Context, store EventStore, sourceID, newID string, upToInd
 		upToIndex = len(events) - 1
 	}
 
-	copied := make([]SessionEvent, upToIndex+1, upToIndex+2)
-	copy(copied, events[:upToIndex+1])
+	return store.AppendEvents(ctx, newID, forkEvents(events[:upToIndex+1], SessionEvent{
+		Kind: EventSessionForked, Timestamp: time.Now(), ForkFrom: sourceID, ForkAt: upToIndex,
+	})...)
+}
 
-	copied = append(copied, SessionEvent{
-		Kind:      EventSessionForked,
-		Timestamp: time.Now(),
-		ForkFrom:  sourceID,
-		ForkAt:    upToIndex,
-	})
-
-	return store.AppendEvents(ctx, newID, copied...)
+func forkEvents(prefix []SessionEvent, fork SessionEvent) []SessionEvent {
+	events := make([]SessionEvent, 0, len(prefix)+1)
+	for _, ev := range prefix {
+		if ev.Message != nil {
+			msg := cloneMessage(*ev.Message)
+			ev.Message = &msg
+		}
+		if ev.ToolCall != nil {
+			call := *ev.ToolCall
+			call.Arguments = slices.Clone(call.Arguments)
+			ev.ToolCall = &call
+		}
+		events = append(events, ev)
+	}
+	return append(events, fork)
 }
 
 // ReplayToSession 从事件日志重建 Session 对象,兼容 Manager。
@@ -120,6 +133,10 @@ func RecordMessages(ctx context.Context, store EventStore, sessionID string, ste
 	if len(msgs) == 0 {
 		return nil
 	}
+	return store.AppendEvents(ctx, sessionID, messageEvents(step, runID, msgs)...)
+}
+
+func messageEvents(step int, runID string, msgs []llm.Message) []SessionEvent {
 	events := make([]SessionEvent, 0, len(msgs))
 	now := time.Now()
 	for _, m := range msgs {
@@ -148,5 +165,5 @@ func RecordMessages(ctx context.Context, store EventStore, sessionID string, ste
 		}
 		events = append(events, ev)
 	}
-	return store.AppendEvents(ctx, sessionID, events...)
+	return events
 }

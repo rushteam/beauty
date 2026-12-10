@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -156,7 +157,9 @@ var (
 
 func cloneSession(s *Session) *Session {
 	msgs := make([]llm.Message, len(s.Messages))
-	copy(msgs, s.Messages)
+	for i, msg := range s.Messages {
+		msgs[i] = cloneMessage(msg)
+	}
 	var meta map[string]json.RawMessage
 	if len(s.Metadata) > 0 {
 		meta = make(map[string]json.RawMessage, len(s.Metadata))
@@ -176,10 +179,20 @@ func cloneSession(s *Session) *Session {
 	}
 }
 
+func cloneMessage(msg llm.Message) llm.Message {
+	msg.Parts = slices.Clone(msg.Parts)
+	msg.ToolCalls = slices.Clone(msg.ToolCalls)
+	for i := range msg.ToolCalls {
+		msg.ToolCalls[i].Arguments = slices.Clone(msg.ToolCalls[i].Arguments)
+	}
+	return msg
+}
+
 // Manager 用 Store(+ 可选 Summarizer)给 Agent 加会话记忆。
 type Manager struct {
 	Store      Store
 	Summarizer *Summarizer
+	forkMu     sync.Mutex
 }
 
 func (m *Manager) prepare(ctx context.Context, id string, req llm.Request) (*Session, []llm.Message, llm.Request, error) {
@@ -202,7 +215,8 @@ func (m *Manager) prepare(ctx context.Context, id string, req llm.Request) (*Ses
 func (m *Manager) persist(ctx context.Context, sess *Session, newMsgs []llm.Message, intermediates []llm.Message, assistant, runID string) error {
 	sess.Messages = append(sess.Messages, newMsgs...)
 	sess.Messages = append(sess.Messages, intermediates...)
-	sess.Messages = append(sess.Messages, llm.Message{Role: llm.Assistant, Content: assistant})
+	final := llm.Message{Role: llm.Assistant, Content: assistant}
+	sess.Messages = append(sess.Messages, final)
 	if m.Summarizer != nil {
 		if err := m.Summarizer.compress(ctx, sess); err != nil {
 			return err
@@ -214,10 +228,11 @@ func (m *Manager) persist(ctx context.Context, sess *Session, newMsgs []llm.Mess
 	}
 	if es, ok := m.Store.(EventStore); ok {
 		msgs := append(append([]llm.Message{}, newMsgs...), intermediates...)
-		if assistant != "" {
-			msgs = append(msgs, llm.Message{Role: llm.Assistant, Content: assistant})
-		}
-		if err := RecordMessages(ctx, es, sess.ID, 0, runID, msgs); err != nil {
+		msgs = append(msgs, final)
+		events := append(messageEvents(0, runID, msgs), SessionEvent{
+			Kind: EventTurnCompleted, Timestamp: sess.UpdatedAt, RunID: runID,
+		})
+		if err := es.AppendEvents(ctx, sess.ID, events...); err != nil {
 			return err
 		}
 	}

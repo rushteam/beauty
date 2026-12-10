@@ -13,7 +13,20 @@ import (
 	"github.com/rushteam/beauty/contrib/llm/agent"
 	"github.com/rushteam/beauty/contrib/llm/agent/agenttest"
 	"github.com/rushteam/beauty/contrib/llm/agent/patchtool"
+	"github.com/rushteam/beauty/contrib/llm/agent/shelltool"
 )
+
+func TestWorkspaceSerialGroupSharedWithShell(t *testing.T) {
+	dir := t.TempDir()
+	patch, err := patchtool.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shell := shelltool.New(shelltool.Config{WorkDir: dir})
+	if patch.SerialGroup == "" || shell.SerialGroup != patch.SerialGroup {
+		t.Fatalf("shell serial group %q and patch serial group %q should match", shell.SerialGroup, patch.SerialGroup)
+	}
+}
 
 func TestApprovalPreviewAndApply(t *testing.T) {
 	for _, stale := range []bool{false, true} {

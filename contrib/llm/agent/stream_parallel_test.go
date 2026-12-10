@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -176,5 +177,89 @@ func TestParallelTools_Disabled(t *testing.T) {
 	}
 	if len(order) != 2 || order[0] != "a" || order[1] != "b" {
 		t.Fatalf("serial order=%v", order)
+	}
+}
+
+func TestToolSerialGroupAfterApproval(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := make(chan string, 4)
+	finish := make(chan struct{})
+	var firstFinished atomic.Bool
+	first := agent.Func("first_write", "", nil, func(ctx context.Context, _ json.RawMessage) (string, error) {
+		started <- "first"
+		select {
+		case <-finish:
+			firstFinished.Store(true)
+			return "first", nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	})
+	first.SerialGroup = "workspace"
+	second := agent.Func("second_write", "", nil, func(context.Context, json.RawMessage) (string, error) {
+		started <- "second"
+		if !firstFinished.Load() {
+			t.Error("second write ran before first write finished")
+		}
+		return "second", nil
+	})
+	second.SerialGroup = first.SerialGroup
+	second.Permission = agent.PermitAsk
+	search := func(name string) agent.Tool {
+		return agent.Func(name, "", nil, func(ctx context.Context, _ json.RawMessage) (string, error) {
+			started <- name
+			select {
+			case <-finish:
+				return name, nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		})
+	}
+	fc := &fakeClient{steps: []*llm.Response{
+		{ToolCalls: []llm.ToolCall{
+			{ID: "1", Name: "first_write"}, {ID: "2", Name: "second_write"},
+			{ID: "3", Name: "search_a"}, {ID: "4", Name: "search_b"},
+		}},
+		{Content: "done"},
+	}}
+	r := &agent.Runner{Client: fc, Tools: []agent.Tool{first, second, search("search_a"), search("search_b")}}
+	out := agent.CollectOutcome(r.Run(ctx, llm.Request{Model: "m"}))
+	if !out.IsPaused() || len(started) != 0 {
+		t.Fatalf("expected the entire batch to pause: %s, started=%d", out.Status, len(started))
+	}
+
+	runID := out.RunID
+	done := make(chan agent.RunOutcome, 1)
+	go func() {
+		done <- agent.CollectOutcome(r.Continue(ctx, runID, []agent.Resolution{{ID: "2", Approved: true}}))
+	}()
+	var active []string
+	for range 3 {
+		select {
+		case name := <-started:
+			active = append(active, name)
+		case <-ctx.Done():
+			t.Fatalf("expected independent searches to run alongside the first write, got %v", active)
+		}
+	}
+	slices.Sort(active)
+	if !slices.Equal(active, []string{"first", "search_a", "search_b"}) {
+		t.Errorf("unexpected concurrent calls: %v", active)
+	}
+	close(finish)
+	out = <-done
+	if _, err := out.Final(); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, m := range fc.lastReq.Messages {
+		if m.Role == llm.Tool {
+			ids = append(ids, m.ToolCallID)
+		}
+	}
+	if !slices.Equal(ids, []string{"1", "2", "3", "4"}) {
+		t.Fatalf("tool result order = %v", ids)
 	}
 }

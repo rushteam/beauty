@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"time"
 
 	"github.com/rushteam/beauty/contrib/llm"
 	"github.com/rushteam/beauty/contrib/llm/agent/checkpoint"
@@ -170,6 +171,49 @@ func (o OrchestratorCheckpoint) Completed(ctx context.Context, runID string) {
 		return
 	}
 	o.append(ctx, runID, checkpoint.NewEvent(checkpoint.TypeRunCompleted, runID))
+}
+
+func (o OrchestratorCheckpoint) recordOutcome(ctx context.Context, out RunOutcome, step int, childRunID, source string) RunOutcome {
+	store := asCheckpointStore(o.Store)
+	if store == nil || out.RunID == "" {
+		return out
+	}
+	var typ checkpoint.Type
+	switch out.Status {
+	case StatusDone:
+		typ = checkpoint.TypeRunCompleted
+	case StatusPaused:
+		typ = checkpoint.TypeRunPaused
+	case StatusError:
+		typ = checkpoint.TypeRunError
+	default:
+		return out
+	}
+	frame := checkpoint.FrameFrom(ctx)
+	name := out.CompletingMember
+	if name == "" {
+		name = o.Name
+	}
+	ev := checkpoint.NewEvent(typ, out.RunID).WithFrame(frame.ParentRunID, name, frame.Depth).WithStep(step)
+	ev.Response, ev.Requirements = out.Response, requirementsToUI(out.Requirements)
+	ev.ChildRunID, ev.Source = childRunID, source
+	if out.Err != nil {
+		ev.Error = out.Err.Error()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if seq, err := checkpoint.AppendSequenced(ctx, store, out.RunID, ev); err == nil {
+		ev.Sequence = seq
+		out.checkpointLog, out.checkpointEvent = store, &ev
+	}
+	return out
+}
+
+func (o OrchestratorCheckpoint) recordFailure(ctx context.Context, out RunOutcome) RunOutcome {
+	if out.Status == StatusError {
+		return o.recordOutcome(ctx, out, 0, "", "")
+	}
+	return out
 }
 
 func (o OrchestratorCheckpoint) Handoff(ctx context.Context, runID, from, to string, step int) {

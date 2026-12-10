@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"iter"
 	"strings"
-	"sync"
 
 	"github.com/rushteam/beauty/contrib/llm"
 	"github.com/rushteam/beauty/contrib/llm/agent/checkpoint"
@@ -67,20 +66,17 @@ func (r *Runner) Continue(ctx context.Context, runID string, resolutions []Resol
 		if out.Status != StatusPaused {
 			r.forgetContextTools(runID)
 		}
-		release() // 先释放再产出终态事件:调用方可能在循环体内立即 Continue 该 run
 		if out.Status == StatusError {
 			if cause := leaseStopCause(ctx, leaseCtx); cause != nil {
 				out.Err = fmt.Errorf("agent: run %q stopped: %w", runID, errors.Join(cause, out.Err))
 			}
 		}
-		switch out.Status {
-		case StatusDone:
-			yield(Event{Type: EventFinal, Response: out.Response, RunID: out.RunID, AgentName: r.Name, TriggerType: tt, TriggerID: tid}, nil)
-		case StatusPaused:
-			yield(Event{Type: EventPaused, Response: out.Response, RunID: out.RunID, Requirements: out.Requirements, AgentName: r.Name, TriggerType: tt, TriggerID: tid}, nil)
-		default:
-			yield(Event{Type: EventError, Response: out.Response, RunID: out.RunID, Err: out.Err, AgentName: r.Name, TriggerType: tt, TriggerID: tid}, out.Err)
+		ev := r.outcomeEvent(out, tt, tid)
+		if out.resumed {
+			ev = r.recordTerminalEvent(ctx, ev)
 		}
+		release() // 先释放再产出终态事件:调用方可能在循环体内立即 Continue 该 run
+		yield(ev, out.Err)
 	}
 }
 
@@ -164,12 +160,13 @@ func (r *Runner) coreRunFunc() AgentRunFunc {
 			}
 			defer release()
 			outcome := r.runLoop(leaseCtx, runID, req, nil, 1, emit, tools, maxSteps)
-			release() // 先释放再产出终态事件:调用方可能在循环体内立即 Continue 该 run
 			if outcome.Status == StatusError {
 				if cause := leaseStopCause(ctx, leaseCtx); cause != nil {
 					outcome.Err = fmt.Errorf("agent: run %q stopped: %w", runID, errors.Join(cause, outcome.Err))
 				}
 			}
+			ev := r.recordTerminalEvent(ctx, r.outcomeEvent(outcome, tt, tid))
+			release() // 先释放再产出终态事件:调用方可能在循环体内立即 Continue 该 run
 			if outcome.Status != StatusPaused {
 				r.forgetContextTools(runID)
 			}
@@ -182,19 +179,26 @@ func (r *Runner) coreRunFunc() AgentRunFunc {
 				_ = r.HistoryProv.Invoked(ctx, r.sessionID(ctx), persistable)
 			}
 
-			switch outcome.Status {
-			case StatusDone:
-				yield(Event{Type: EventFinal, Response: outcome.Response, RunID: outcome.RunID, AgentName: r.Name, TriggerType: tt, TriggerID: tid}, nil)
-			case StatusPaused:
-				yield(Event{Type: EventPaused, Response: outcome.Response, RunID: outcome.RunID, Requirements: outcome.Requirements, AgentName: r.Name, TriggerType: tt, TriggerID: tid}, nil)
-			default:
-				yield(Event{Type: EventError, Response: outcome.Response, RunID: outcome.RunID, Err: outcome.Err, AgentName: r.Name, TriggerType: tt, TriggerID: tid}, outcome.Err)
-			}
+			yield(ev, outcome.Err)
 		}
 	}
 }
 
-func (r *Runner) continueLoop(ctx context.Context, runID string, resolutions []Resolution, emit func(Event), tools []Tool, maxSteps int) RunOutcome {
+func (r *Runner) outcomeEvent(out RunOutcome, tt TriggerType, tid string) Event {
+	ev := Event{
+		Type: EventError, Step: out.step, Response: out.Response, RunID: out.RunID, Err: out.Err,
+		AgentName: r.Name, TriggerType: tt, TriggerID: tid,
+	}
+	switch out.Status {
+	case StatusDone:
+		ev.Type = EventFinal
+	case StatusPaused:
+		ev.Type, ev.Requirements = EventPaused, out.Requirements
+	}
+	return ev
+}
+
+func (r *Runner) continueLoop(ctx context.Context, runID string, resolutions []Resolution, emit func(Event), tools []Tool, maxSteps int) (out RunOutcome) {
 	if runID == "" {
 		return outcomeError("", nil, nil, fmt.Errorf("agent: Continue requires runID"))
 	}
@@ -212,12 +216,12 @@ func (r *Runner) continueLoop(ctx context.Context, runID string, resolutions []R
 	if snap.ApprovalSession != "" && snap.ApprovalSession != r.approvalSession(ctx) {
 		return outcomeError(runID, nil, snap.Messages, errors.New("agent: run belongs to another approval session"))
 	}
-	r.appendCheckpoint(ctx, runID, checkpoint.NewEvent(checkpoint.TypeRunResumed, runID))
-
 	if snap.ChildRunID != "" && len(snap.PendingTCs) == 0 {
-		return r.continueNested(ctx, runID, snap, resolutions)
+		r.appendCheckpoint(ctx, runID, checkpoint.NewEvent(checkpoint.TypeRunResumed, runID))
+		out := r.continueNested(ctx, runID, snap, resolutions)
+		out.resumed = true
+		return out
 	}
-
 	byRes := map[string]Resolution{}
 	for _, res := range resolutions {
 		byRes[res.ID] = res
@@ -227,6 +231,8 @@ func (r *Runner) continueLoop(ctx context.Context, runID string, resolutions []R
 			return outcomeError(runID, nil, snap.Messages, fmt.Errorf("agent: missing resolution for %q", req.ID))
 		}
 	}
+	r.appendCheckpoint(ctx, runID, checkpoint.NewEvent(checkpoint.TypeRunResumed, runID))
+	defer func() { out.resumed = true }()
 
 	byName := r.toolIndexFrom(tools)
 	req := snap.Request
@@ -402,8 +408,8 @@ func (r *Runner) runLoop(ctx context.Context, runID string, req llm.Request, msg
 				return out
 			}
 			_ = r.Store.Delete(ctx, runID)
-			r.appendCheckpoint(ctx, runID, checkpoint.NewEvent(checkpoint.TypeRunCompleted, runID).WithStep(step))
 			out := outcomeDone(runID, resp, msgs)
+			out.step = step
 			r.afterTurn(ctx, &out)
 			return out
 		}
@@ -425,23 +431,18 @@ func (r *Runner) runLoop(ctx context.Context, runID string, req llm.Request, msg
 				Step:            step,
 				ApprovalSession: r.approvalSession(ctx),
 			}
-			r.checkpointPaused(ctx, runID, nil, step, resp, reqs)
 			if err := r.saveCheckpoint(ctx, runID, snap); err != nil {
 				out := outcomeError(runID, last, msgs, err)
 				r.afterTurn(ctx, &out)
 				return out
 			}
 			out := outcomePaused(runID, resp, msgs, reqs)
+			out.step = step
 			r.afterTurn(ctx, &out)
 			return out
 		}
 
-		var emitMu sync.Mutex
-		emitUI := func(e Event) {
-			emitMu.Lock()
-			r.emitEvent(ctx, runID, emit, e)
-			emitMu.Unlock()
-		}
+		emitUI := func(e Event) { r.emitEvent(ctx, runID, emit, e) }
 		toolMsgs, fatal, nested := r.runTools(ctx, step, byName, resp.ToolCalls, emitUI)
 		for i := range toolMsgs {
 			toolMsgs[i].Source = llm.SourceTool
@@ -483,7 +484,6 @@ func (r *Runner) runLoop(ctx context.Context, runID string, req llm.Request, msg
 	}
 	// maxSteps 到达但最后一步(无 tools)模型仍未给出无工具回复——不应到这里
 	out := outcomeError(runID, last, msgs, ErrMaxSteps)
-	r.appendCheckpoint(ctx, runID, checkpoint.NewEvent(checkpoint.TypeRunError, runID).WithStep(maxSteps))
 	r.afterTurn(ctx, &out)
 	return out
 }

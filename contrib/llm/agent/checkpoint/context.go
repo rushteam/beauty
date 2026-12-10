@@ -49,6 +49,10 @@ func WriteSSE(w io.Writer, ev Event) error {
 	if err != nil {
 		return err
 	}
+	if ev.Sequence > 0 {
+		_, err = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Sequence, ev.Type, b)
+		return err
+	}
 	_, err = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, b)
 	return err
 }

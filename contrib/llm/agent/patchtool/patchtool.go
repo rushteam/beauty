@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/rushteam/beauty/contrib/llm/agent"
+	"github.com/rushteam/beauty/contrib/llm/agent/internal/workspace"
 )
 
 const (
@@ -70,7 +71,7 @@ func New(workDir string) (agent.Tool, error) {
 	if err != nil {
 		return agent.Tool{}, err
 	}
-	workspace, err := root.Stat(".")
+	workspaceInfo, err := root.Stat(".")
 	_ = root.Close()
 	if err != nil {
 		return agent.Tool{}, err
@@ -96,7 +97,7 @@ func New(workDir string) (agent.Tool, error) {
 		if err != nil {
 			return "", err
 		}
-		if !os.SameFile(workspace, current) {
+		if !os.SameFile(workspaceInfo, current) {
 			return "", errors.New("patchtool: workspace directory changed")
 		}
 		staged := make([]stagedChange, 0, len(changes))
@@ -124,6 +125,7 @@ func New(workDir string) (agent.Tool, error) {
 			})
 		})
 	tool.Permission = agent.PermitAsk
+	tool.SerialGroup = workspace.SerialGroup(workDir)
 	tool.ApprovalPreview = func(ctx context.Context, args json.RawMessage) (string, error) {
 		return withChanges(ctx, args, func(_ *os.Root, entries []stagedChange) (string, error) {
 			var diff strings.Builder

@@ -2,8 +2,9 @@ package agent
 
 import (
 	"context"
+	"reflect"
+	"time"
 
-	"github.com/rushteam/beauty/contrib/llm"
 	"github.com/rushteam/beauty/contrib/llm/agent/checkpoint"
 )
 
@@ -38,6 +39,14 @@ func (s *MemoryCheckpointStore) LoadEvents(ctx context.Context, runID string) ([
 
 func (s *MemoryCheckpointStore) EventCount(ctx context.Context, runID string) (int, error) {
 	return s.log.EventCount(ctx, runID)
+}
+
+func (s *MemoryCheckpointStore) AppendSequenced(ctx context.Context, runID string, events ...checkpoint.Event) (int, error) {
+	return s.log.AppendSequenced(ctx, runID, events...)
+}
+
+func (s *MemoryCheckpointStore) LoadEventPage(ctx context.Context, runID string, after, limit int) (checkpoint.EventPage, error) {
+	return s.log.LoadEventPage(ctx, runID, after, limit)
 }
 
 // Delete 删除暂停快照;事件日志保留供 UI 回放与审计。
@@ -121,34 +130,41 @@ func (r *Runner) emitEvent(ctx context.Context, runID string, emit func(Event), 
 	if e.AgentName == "" {
 		e.AgentName = r.Name
 	}
+	e = r.recordUIEvent(ctx, e)
 	if emit != nil {
 		emit(e)
 	}
-	if r.checkpointStore() == nil {
-		return
+}
+
+func (r *Runner) recordUIEvent(ctx context.Context, e Event) Event {
+	store := r.checkpointStore()
+	if store == nil || e.RunID == "" {
+		return e
 	}
-	frame := r.runFrame(ctx, runID)
-	r.appendCheckpoint(ctx, runID, AgentEventToCheckpoint(e, frame))
+	frame := r.runFrame(ctx, e.RunID)
+	events := []checkpoint.Event{AgentEventToCheckpoint(e, frame)}
 	if e.Type == EventStep && e.Response != nil && len(e.Response.ToolCalls) > 0 {
-		r.recordModelCheckpoint(ctx, runID, e.Step, e.Response)
+		model := checkpoint.NewEvent(checkpoint.TypeModelResponse, e.RunID).WithStep(e.Step)
+		model.Response = e.Response
+		events = append(events, model.WithFrame(frame.ParentRunID, frame.AgentName, frame.Depth))
 	}
+	if seq, err := checkpoint.AppendSequenced(ctx, store, e.RunID, events...); err == nil {
+		events[0].Sequence = seq - len(events) + 1
+		e.checkpointLog, e.checkpointEvent = store, &events[0]
+	}
+	return e
 }
 
-func (r *Runner) recordModelCheckpoint(ctx context.Context, runID string, step int, resp *llm.Response) {
-	if resp == nil || len(resp.ToolCalls) == 0 {
-		return
-	}
-	ev := checkpoint.NewEvent(checkpoint.TypeModelResponse, runID).WithStep(step)
-	ev.Response = resp
-	r.appendCheckpoint(ctx, runID, ev)
+func (r *Runner) recordTerminalEvent(ctx context.Context, e Event) Event {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return r.recordUIEvent(ctx, e)
 }
 
-func (r *Runner) checkpointPaused(ctx context.Context, runID string, emit func(Event), step int, resp *llm.Response, reqs []Requirement) {
-	ev := checkpoint.NewEvent(checkpoint.TypeRunPaused, runID).WithStep(step)
-	ev.Response = resp
-	ev.Requirements = requirementsToUI(reqs)
-	r.appendCheckpoint(ctx, runID, ev)
-	if emit != nil {
-		emit(Event{Type: EventPaused, Step: step, Response: resp, RunID: runID, Requirements: reqs})
+// RecordedCheckpoint 返回本事件已在 log 中记录的 checkpoint。
+func (e Event) RecordedCheckpoint(log checkpoint.EventLog) (checkpoint.Event, bool) {
+	if e.checkpointLog != nil && reflect.ValueOf(e.checkpointLog).Comparable() && e.checkpointLog == log {
+		return *e.checkpointEvent, true
 	}
+	return checkpoint.Event{}, false
 }

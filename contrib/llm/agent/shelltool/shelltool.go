@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/rushteam/beauty/contrib/llm"
 	"github.com/rushteam/beauty/contrib/llm/agent"
+	"github.com/rushteam/beauty/contrib/llm/agent/internal/workspace"
 )
 
 const (
@@ -241,6 +243,12 @@ func (c Config) checkCommand(command string) (string, error) {
 
 func newShellTool(cfg Config, exec executor) agent.Tool {
 	shell, shellArgs := cfg.shellCommand()
+	serialGroup := toolName
+	if cfg.Sandbox == nil || filepath.IsAbs(cfg.WorkDir) {
+		if group := workspace.SerialGroup(cfg.WorkDir); group != "" {
+			serialGroup = group
+		}
+	}
 	maxOutput := cfg.MaxOutput
 	if maxOutput <= 0 {
 		maxOutput = defaultMaxOutput
@@ -293,6 +301,7 @@ func newShellTool(cfg Config, exec executor) agent.Tool {
 		},
 		Call:                call,
 		Permission:          cfg.effectivePermission(),
+		SerialGroup:         serialGroup,
 		CallPermission:      cfg.callPermission,
 		MatchApprovalPrefix: cfg.matchApprovalPrefix,
 	}

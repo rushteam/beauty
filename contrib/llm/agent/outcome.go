@@ -8,6 +8,7 @@ import (
 	"iter"
 
 	"github.com/rushteam/beauty/contrib/llm"
+	"github.com/rushteam/beauty/contrib/llm/agent/checkpoint"
 )
 
 // RunStatus 是一次 Run/Continue 的结果状态(亦用于 Registry)。
@@ -66,7 +67,17 @@ type RunOutcome struct {
 	Err              error         // Status=Error 时非 nil
 	CompletingMember string        // 编排器用:完成终态的成员名(Team 等)
 	// Usage 是这次 run 里各次模型调用的用量合计,来自事件流,不从消息正文回推。
-	Usage llm.Usage
+	Usage   llm.Usage
+	step    int  // Runner 终态 checkpoint 所在步
+	resumed bool // Continue 已通过前置检查并恢复本轮
+
+	checkpointLog   checkpoint.EventLog
+	checkpointEvent *checkpoint.Event
+}
+
+func (o RunOutcome) withCheckpoint(e Event) Event {
+	e.checkpointLog, e.checkpointEvent = o.checkpointLog, o.checkpointEvent
+	return e
 }
 
 // IsDone 表示已得到终态文本回复。

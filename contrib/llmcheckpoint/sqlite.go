@@ -214,27 +214,30 @@ func (s *SQLiteStore) Release(ctx context.Context, runID string, lease agent.Run
 
 // AppendEvents 实现 checkpoint.EventLog。
 func (s *SQLiteStore) AppendEvents(ctx context.Context, runID string, events ...checkpoint.Event) error {
-	if len(events) == 0 {
-		return nil
-	}
-	var existing []byte
-	_ = s.db.QueryRowContext(ctx, `SELECT events FROM run_events WHERE id=?`, runID).Scan(&existing)
-	var prev []checkpoint.Event
-	if len(existing) > 0 {
-		if err := json.Unmarshal(existing, &prev); err != nil {
-			return fmt.Errorf("llmcheckpoint: decode events: %w", err)
-		}
-	}
-	prev = append(prev, events...)
-	raw, err := json.Marshal(prev)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.ExecContext(ctx, `
-INSERT INTO run_events(id, events) VALUES(?,?)
-ON CONFLICT(id) DO UPDATE SET events=excluded.events
-`, runID, raw)
+	_, err := s.AppendSequenced(ctx, runID, events...)
 	return err
+}
+
+// AppendSequenced 用单条 SQLite 写入追加并分配序号。
+func (s *SQLiteStore) AppendSequenced(ctx context.Context, runID string, events ...checkpoint.Event) (int, error) {
+	if len(events) == 0 {
+		return s.EventCount(ctx, runID)
+	}
+	raw, err := json.Marshal(events)
+	if err != nil {
+		return 0, err
+	}
+	var sequence int
+	err = s.db.QueryRowContext(ctx, `
+INSERT INTO run_events(id, events) VALUES(?,?)
+ON CONFLICT(id) DO UPDATE SET events=CASE
+  WHEN json_array_length(CAST(run_events.events AS TEXT)) = 0 THEN excluded.events
+  ELSE substr(rtrim(CAST(run_events.events AS TEXT), char(9,10,13,32)), 1,
+    length(rtrim(CAST(run_events.events AS TEXT), char(9,10,13,32))) - 1) || ',' || substr(CAST(excluded.events AS TEXT), 2)
+END
+RETURNING json_array_length(CAST(events AS TEXT))
+`, runID, raw).Scan(&sequence)
+	return sequence, err
 }
 
 // LoadEvents 实现 checkpoint.EventLog。
@@ -254,13 +257,48 @@ func (s *SQLiteStore) LoadEvents(ctx context.Context, runID string) ([]checkpoin
 	return events, nil
 }
 
+// LoadEventPage 只将一页事件从 SQLite 读入 Go，同一查询返回日志尾位置。
+func (s *SQLiteStore) LoadEventPage(ctx context.Context, runID string, after, limit int) (checkpoint.EventPage, error) {
+	if after < 0 || limit < 1 {
+		return checkpoint.EventPage{}, checkpoint.ErrEventCursor
+	}
+	var total int
+	var tail sql.NullString
+	var raw []byte
+	err := s.db.QueryRowContext(ctx, `
+SELECT json_array_length(data), json_extract(data, '$[#-1].type'),
+  (SELECT json_group_array(json(value)) FROM
+    (SELECT value FROM json_each(data) WHERE key >= ? ORDER BY key LIMIT ?))
+FROM (SELECT CAST(events AS TEXT) AS data FROM run_events WHERE id=?)
+`, after, limit, runID).Scan(&total, &tail, &raw)
+	if err != nil && err != sql.ErrNoRows {
+		return checkpoint.EventPage{}, err
+	}
+	if after > total {
+		return checkpoint.EventPage{}, checkpoint.ErrEventCursor
+	}
+	page := checkpoint.EventPage{Events: []checkpoint.Event{}, Cursor: after, Tail: checkpoint.Type(tail.String)}
+	if len(raw) != 0 {
+		if err := json.Unmarshal(raw, &page.Events); err != nil {
+			return checkpoint.EventPage{}, err
+		}
+	}
+	for i := range page.Events {
+		page.Events[i].Sequence = after + i + 1
+	}
+	page.Cursor += len(page.Events)
+	page.HasMore = page.Cursor < total
+	return page, nil
+}
+
 // EventCount 实现 checkpoint.EventLog。
 func (s *SQLiteStore) EventCount(ctx context.Context, runID string) (int, error) {
-	events, err := s.LoadEvents(ctx, runID)
-	if err != nil {
-		return 0, err
+	var count int
+	err := s.db.QueryRowContext(ctx, `SELECT json_array_length(CAST(events AS TEXT)) FROM run_events WHERE id=?`, runID).Scan(&count)
+	if err == sql.ErrNoRows {
+		return 0, nil
 	}
-	return len(events), nil
+	return count, err
 }
 
 var (

@@ -266,6 +266,17 @@ out := agent.CollectOutcome(chain.Run(ctx, req))
 resp, _ := out.Final()
 ```
 
+### 工具并发控制
+
+同一轮默认允许工具并行，`Runner.ParallelTools = agent.Bool(false)` 可将整轮改为串行。
+给共享资源的工具设置相同的 `Tool.SerialGroup`，同一 Runner 中这些调用便互斥。
+同一轮按模型给出的顺序执行组内调用，其他组和未分组的工具仍可并行。
+`TypedFunc` 可用 `agent.WithToolSerialGroup("catalog-writes")` 设置串行组。
+
+`apply_patch` 和前台 `shell` 会按工作目录自动分组。配置沙箱时，前台 shell 可通过
+绝对 `WorkDir` 参与自动分组。使用沙箱相对路径时，可以在注册工具前手动设置
+`Tool.SerialGroup`。后台 `shell_start` 启动后立即返回，后台进程的生命周期由 `Jobs` 管理。
+
 ### 规划 / 团队 / 策略包装
 
 `RunOutcome.Status` 为 `done` / `paused` / `error`。`out.Final()` 在 Done 时返回 `*Response`,Paused 时返回 `ErrPaused`。
@@ -440,6 +451,15 @@ Store 实现 `RunCoordinator` 时(`MemoryRunStore`、`llmcheckpoint` 的 Redis/S
 `Runner.Cancel(ctx, runID)` 取消正在执行的 run:本进程内立即生效;run 在其他副本时经
 `RunCanceler` 写入取消标记,持有者在下次续约(至多 `RunLeaseTTL/3`)时停止,结果错误包装 `ErrRunCancelRequested`。
 
+### 运行事件分页与重连
+
+为 `httpui.Handler` 配置 checkpoint Store 并与 Runner 共用，HTTP 执行和后台 Runner 都可
+通过同一份日志恢复事件。序号从 1 开始，在每个 `run_id` 内递增。
+
+- `GET /events/page?run_id=…&after=0&limit=100` 返回 JSON。用响应里的 `cursor` 翻页，`has_more` 表示当次读取还有后续事件。
+- `GET /events?run_id=…&follow=true` 以 SSE 补读历史并继续等待新事件。重连时使用 `Last-Event-ID` 或 `after`，SSE 中的 `id` 与 JSON 的 `sequence` 一致。
+- 带事件日志的 `POST /run` 和 `POST /continue` 在客户端断线后继续执行和记录。审批暂停可以在原 run 上继续，订阅会等到完成或出错。
+
 ### 效果评测(`llm/agent/eval`)
 
 提示词/模型/流程改动的灰度与对比原语:`Bucket`/`InCanary` 稳定分桶;`Arm` 累计一次成功/返工/失败,
@@ -589,6 +609,10 @@ out := mgr.Run(ctx, "session-123", r, llm.Request{Model: "gpt-4o",
     Messages: []llm.Message{{Role: llm.User, Content: "接着上次说"}}})
 resp, _ := out.Final()
 ```
+
+使用 `mgr.ForkAtTurn(ctx, "session-123", "session-branch", out.RunID)`，可从已完成的顶层轮次
+创建独立会话。分支保留该轮及之前的消息和工具往返，并可按新 ID 继续 `Run`。
+详见[会话分叉](agent/session/README.md#按完整轮次分叉)。
 
 ### 长期记忆工具(`llm/agent/memory`)
 

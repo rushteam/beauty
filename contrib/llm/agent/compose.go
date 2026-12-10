@@ -186,13 +186,14 @@ func (c *Chain) Run(ctx context.Context, req llm.Request, opts ...Option) iter.S
 	return func(yield func(Event, error) bool) {
 		c.ensureStore()
 		out := c.runFrom(ctx, newRunID(), req, 0, nil, yield, opts...)
+		out = c.cp().recordFailure(ctx, out)
 		switch out.Status {
 		case StatusDone:
-			yield(Event{Type: EventFinal, Response: out.Response, RunID: out.RunID, AgentName: c.Name}, nil)
+			yield(out.withCheckpoint(Event{Type: EventFinal, Response: out.Response, RunID: out.RunID, AgentName: c.Name}), nil)
 		case StatusPaused:
-			yield(Event{Type: EventPaused, Response: out.Response, RunID: out.RunID, Requirements: out.Requirements, AgentName: c.Name}, nil)
+			yield(out.withCheckpoint(Event{Type: EventPaused, Response: out.Response, RunID: out.RunID, Requirements: out.Requirements, AgentName: c.Name}), nil)
 		default:
-			yield(Event{Type: EventError, Response: out.Response, RunID: out.RunID, Err: out.Err, AgentName: c.Name}, out.Err)
+			yield(out.withCheckpoint(Event{Type: EventError, Response: out.Response, RunID: out.RunID, Err: out.Err, AgentName: c.Name}), out.Err)
 		}
 	}
 }
@@ -204,18 +205,17 @@ func (c *Chain) Continue(ctx context.Context, runID string, resolutions []Resolu
 		out := c.continueSync(ctx, runID, resolutions, yield, opts...)
 		switch out.Status {
 		case StatusDone:
-			yield(Event{Type: EventFinal, Response: out.Response, RunID: out.RunID, AgentName: c.Name}, nil)
+			yield(out.withCheckpoint(Event{Type: EventFinal, Response: out.Response, RunID: out.RunID, AgentName: c.Name}), nil)
 		case StatusPaused:
-			yield(Event{Type: EventPaused, Response: out.Response, RunID: out.RunID, Requirements: out.Requirements, AgentName: c.Name}, nil)
+			yield(out.withCheckpoint(Event{Type: EventPaused, Response: out.Response, RunID: out.RunID, Requirements: out.Requirements, AgentName: c.Name}), nil)
 		default:
-			yield(Event{Type: EventError, Response: out.Response, RunID: out.RunID, Err: out.Err, AgentName: c.Name}, out.Err)
+			yield(out.withCheckpoint(Event{Type: EventError, Response: out.Response, RunID: out.RunID, Err: out.Err, AgentName: c.Name}), out.Err)
 		}
 	}
 }
 
-func (c *Chain) continueSync(ctx context.Context, runID string, resolutions []Resolution, emit func(Event, error) bool, opts ...Option) RunOutcome {
+func (c *Chain) continueSync(ctx context.Context, runID string, resolutions []Resolution, emit func(Event, error) bool, opts ...Option) (result RunOutcome) {
 	cp := c.cp()
-	cp.Resumed(ctx, runID)
 	snap, err := loadSnapshotFromStore(ctx, c.Store, runID)
 	if err != nil {
 		return outcomeError(runID, nil, nil, err)
@@ -228,6 +228,8 @@ func (c *Chain) continueSync(ctx context.Context, runID string, resolutions []Re
 		return outcomeError(runID, nil, nil, fmt.Errorf("agent: chain resume lost for %q", runID))
 	}
 	cr := v.(chainResume)
+	cp.Resumed(ctx, runID)
+	defer func() { result = cp.recordFailure(ctx, result) }()
 	out := collectMemberContinue(ctx, cr.agent, cr.childID, resolutions, func(e Event) {
 		e.AgentName = c.Name
 		emit(e, nil)
@@ -241,8 +243,7 @@ func (c *Chain) continueSync(ctx context.Context, runID string, resolutions []Re
 		if err := saveSnapshotWithCheckpoint(ctx, c.Store, runID, snap); err != nil {
 			return outcomeError(runID, out.Response, nil, err)
 		}
-		cp.Paused(ctx, runID, snap.ChainStep, out.Response, reqs, out.RunID, snap.ChildSource)
-		return outcomePaused(runID, out.Response, out.Messages, reqs)
+		return cp.recordOutcome(ctx, outcomePaused(runID, out.Response, out.Messages, reqs), snap.ChainStep, out.RunID, snap.ChildSource)
 	case StatusError:
 		return outcomeError(runID, out.Response, out.Messages, out.Err)
 	case StatusDone:
@@ -298,9 +299,8 @@ func (c *Chain) runFrom(ctx context.Context, runID string, req llm.Request, star
 			if err := saveSnapshotWithCheckpoint(ctx, c.Store, runID, snap); err != nil {
 				return outcomeError(runID, out.Response, nil, err)
 			}
-			cp.Paused(ctx, runID, i, out.Response, reqs, out.RunID, src)
 			c.resumes.Store(runID, chainResume{agent: a, childID: out.RunID})
-			return outcomePaused(runID, out.Response, out.Messages, reqs)
+			return cp.recordOutcome(ctx, outcomePaused(runID, out.Response, out.Messages, reqs), i, out.RunID, src)
 		case StatusError:
 			return outcomeError(runID, out.Response, out.Messages, out.Err)
 		case StatusDone:
@@ -314,9 +314,8 @@ func (c *Chain) runFrom(ctx context.Context, runID string, req llm.Request, star
 			return outcomeError(runID, out.Response, out.Messages, fmt.Errorf("agent: chain unexpected status %q", out.Status))
 		}
 	}
-	cp.Completed(ctx, runID)
 	_ = c.Store.Delete(ctx, runID)
-	return outcomeDone(runID, last, nil)
+	return cp.recordOutcome(ctx, outcomeDone(runID, last, nil), 0, "", "")
 }
 
 // Info 实现 Agent。

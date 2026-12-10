@@ -56,6 +56,7 @@ type Event struct {
 	AgentName   string    `json:"agent_name,omitempty"`
 	Depth       int       `json:"depth,omitempty"`
 	Step        int       `json:"step,omitempty"`
+	Sequence    int       `json:"sequence,omitempty"` // 在所属日志内从 1 开始递增
 
 	Response     *llm.Response `json:"response,omitempty"`
 	ToolCall     *llm.ToolCall `json:"tool_call,omitempty"`

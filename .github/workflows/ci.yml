@@ -89,6 +89,7 @@ jobs:
           - kitex
           - llm
           - llmcheckpoint
+          - llmsandbox
           - llmservice
           - llmsession
           - mcp

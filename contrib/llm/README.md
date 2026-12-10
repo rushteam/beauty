@@ -649,6 +649,47 @@ for ev, err := range r.Run(ctx, req) { /* EventSteer 可见插话 */ }
 否则追加一条 user 消息),不改 `System`,也不写入对话历史。provider 的前缀缓存从请求头部匹配,
 动态内容放在末尾只多花它自己的 token,不会让前面的历史缓存失效。
 
+### 文本补丁审批（`patchtool`）
+
+`patchtool.New(repo)` 返回 `apply_patch` 工具，加入 `Runner.Tools` 即可使用。模型通过
+`{"files":[{"path":"notes.txt","before":"旧文本\n","after":"新文本\n"}]}` 提交修改。
+创建时将 `before` 设为 `null`，删除时将 `after` 设为 `null`。目录须已存在，路径使用 `/` 分隔。
+每次调用最多处理 32 个普通文本文件，输入上限为 1 MiB。
+
+工具逐次审批。暂停事件的 `Requirement.Preview` 提供统一 diff，UI/checkpoint 事件使用
+`preview` 字段。无效补丁会提供 `PreviewError`（UI 字段 `preview_error`）。
+调用方展示预览后，用 `Continue` 提交对应 ID 的 `Resolution`。同步脚本可以使用
+`agent.SyncHITLRequirements` 读取完整审批信息。批准后，工具重新核对预览和源文件内容。
+文件逐个替换，普通执行错误会尝试回滚已经完成的文件操作。
+
+### shell 命令策略与会话级授权
+
+`PolicyConfig.PrefixRules` 按参数匹配命令前缀，支持 `allow`、`prompt` 和 `forbidden`，
+优先级从高到低是 `forbidden`、`prompt`、`allow`。原有正则规则继续可用。
+`Match` 和 `NotMatch` 在创建策略时检查规则示例。
+
+```go
+policy, err := shelltool.NewPolicy(shelltool.PolicyConfig{
+    PrefixRules: []shelltool.PrefixRule{
+        {Prefix: []string{"git", "status"}, Decision: shelltool.PrefixAllow,
+            Match: []string{"git status --short"}, NotMatch: []string{"git status-extra"}},
+        {Prefix: []string{"git", "push"}, Decision: shelltool.PrefixPrompt},
+    },
+})
+// 检查 err 后，把 policy 传给 shelltool.Config.Policy。
+```
+
+默认使用 `sh -c` 时，静态 `allow` 规则可放行明确匹配的命令。调用方可显式设置
+`Config.Permission: agent.PermitAsk` 来保留人工审批。命令替换、变量展开和重定向等
+复杂语法需要由原有策略和工具权限决定。需要操作系统隔离时，把
+[`contrib/llmsandbox`](../llmsandbox) 创建的执行器设为 `Config.Sandbox`。
+
+`agent.WithApprovalSession(ctx, id)` 为 `Run` 和 `Continue` 指定会话。
+`session.Manager` 会自动传入会话 ID，单会话 Runner 也可直接配置 `Runner.SessionID`。
+审批方可提交 `Resolution{ID: id, Approved: true, ForSession: true}`，授权该会话内相同的工具调用。
+给 shell 审批额外提供 `CommandPrefix: []string{"go", "test"}`，即可扩展至匹配该参数前缀的
+单条字面命令。授权保存在 Runner 内存中，可用 `ClearSessionApprovals` 撤销。
+
 ### 后台 shell 任务(`shelltool.Jobs`)
 
 构建、测试、开发服务器这类耗时命令不必阻塞一步工具调用:`shell_start` 立即返回 `job_id`,
@@ -666,7 +707,8 @@ r := &agent.Runner{Client: cli, Tools: jobs.Tools()}
 
 每个任务只保留最近 `BufferBytes`(默认 1 MiB)输出,被挤掉的字节数在 `dropped_bytes` 里;单次读取上限是 `MaxOutput`。
 同时运行最多 `MaxJobs`(默认 8)个,已结束的任务保留最近 `KeepFinished`(默认 32)个。
-Unix 上每个任务是独立进程组,kill/超时/`Close` 会连同它派生的子进程一起结束。
+Unix 宿主执行使用独立进程组，kill、超时和 `Close` 会终止组内进程。配置 `Sandbox` 时，
+由执行器负责取消和回收任务。
 
 **环境探测**:`shelltool.NewEnvProvider(cfg)` 是一个 `ContextProvider`,首次运行时探测操作系统与发行版、shell、
 工作目录和常用命令(`DefaultProbeCommands`:git、go、node、python3、docker、kubectl…)的版本,缓存后每轮追加到

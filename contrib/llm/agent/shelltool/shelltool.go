@@ -1,14 +1,14 @@
 // Package shelltool 提供带策略预检与输出截断的 shell 执行工具。
-// Policy 是 UX 层 guardrail;真正的安全边界是 agent.Permission(默认 PermitAsk 需审批)。
+// Policy 与 agent.Permission 负责准入与审批，操作系统隔离由可选 Sandbox 强制执行。
 package shelltool
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,7 +22,7 @@ const (
 	defaultTimeout   = 30
 
 	toolName        = "shell"
-	toolDescription = "在主机上执行 shell 命令并返回合并后的 stdout/stderr"
+	toolDescription = "执行 shell 命令并返回合并后的 stdout/stderr"
 )
 
 var toolParameters = json.RawMessage(`{
@@ -42,10 +42,12 @@ var toolParameters = json.RawMessage(`{
 //  3. 默认:放行;DefaultDeny 时拒绝。
 //
 // 因此 `^ls\b` 不会放行 `ls && rm -rf ~`,`^echo\b` 也不会放行 `echo $(curl x | sh)`。
+// 参数前缀的 forbidden 规则先于正则评估，allow 和 prompt 可补充白名单。
 type Policy struct {
 	allows      []policyPattern
 	denies      []policyPattern
 	defaultDeny bool
+	prefixRules []PrefixRule
 }
 
 type policyPattern struct {
@@ -59,11 +61,18 @@ type PolicyConfig struct {
 	DenyList  []string // 正则,对整条命令和每个子命令匹配,命中任一则拒绝。
 	// DefaultDeny 为 true 时,未被允许列表覆盖的命令一律拒绝(纯白名单模式)。
 	DefaultDeny bool
+	PrefixRules []PrefixRule // 参数级规则。forbidden 优先于 prompt，prompt 优先于 allow。
 }
 
 // NewPolicy 从配置创建 Policy。
 func NewPolicy(cfg PolicyConfig) (*Policy, error) {
 	p := &Policy{defaultDeny: cfg.DefaultDeny}
+	for _, rule := range cfg.PrefixRules {
+		if err := rule.validate(); err != nil {
+			return nil, err
+		}
+		p.prefixRules = append(p.prefixRules, PrefixRule{Prefix: slices.Clone(rule.Prefix), Decision: rule.Decision})
+	}
 	for _, pat := range cfg.AllowList {
 		re, err := regexp.Compile(pat)
 		if err != nil {
@@ -83,6 +92,10 @@ func NewPolicy(cfg PolicyConfig) (*Policy, error) {
 
 // Evaluate 判断命令是否允许执行。返回 (allowed, reason)。
 func (p *Policy) Evaluate(command string) (bool, string) {
+	return p.evaluate(command, true)
+}
+
+func (p *Policy) evaluate(command string, usePrefixAllow bool) (bool, string) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return false, "empty command"
@@ -91,6 +104,10 @@ func (p *Policy) Evaluate(command string) (bool, string) {
 		return true, ""
 	}
 	segments, opaque := splitCommand(command)
+	prefix := p.prefixDecision(segments, opaque)
+	if prefix == PrefixForbidden {
+		return false, "matched forbidden command prefix"
+	}
 	if !opaque && len(segments) > 0 {
 		matched := make([]string, 0, len(segments))
 		for _, seg := range segments {
@@ -111,6 +128,12 @@ func (p *Policy) Evaluate(command string) (bool, string) {
 		if pat, ok := matchAny(p.denies, seg); ok {
 			return false, fmt.Sprintf("matched deny pattern %q in %q", pat, seg)
 		}
+	}
+	if usePrefixAllow && !opaque && len(segments) > 0 && slices.IndexFunc(segments, func(segment string) bool {
+		decision := p.segmentDecision(segment)
+		return decision != PrefixAllow && decision != PrefixPrompt
+	}) == -1 {
+		return true, "matched command prefix"
 	}
 	if p.defaultDeny {
 		if opaque {
@@ -147,6 +170,7 @@ type Config struct {
 	Timeout    int              // 超时秒数(默认 30)
 	Policy     *Policy          // 命令策略(nil = 全部允许)
 	Permission agent.Permission // 工具权限(默认 PermitAsk — 需审批)
+	Sandbox    Sandbox          // nil 时沿用主机执行。后台任务也使用同一配置。
 	allowSet   bool             // 内部: 显式 PermitAllow(零值与未设置歧义)
 }
 
@@ -186,7 +210,8 @@ type executor func(ctx context.Context, shell string, args []string, workDir str
 
 // New 创建 shell 工具。
 func New(cfg Config) agent.Tool {
-	return newShellTool(cfg, defaultExecutor)
+	cfg.ShellArgs = slices.Clone(cfg.ShellArgs)
+	return newShellTool(cfg, cfg.execute)
 }
 
 func (c Config) shellCommand() (string, []string) {
@@ -205,7 +230,7 @@ func (c Config) shellCommand() (string, []string) {
 func (c Config) checkCommand(command string) (string, error) {
 	command = strings.TrimSpace(command)
 	if c.Policy != nil {
-		if ok, reason := c.Policy.Evaluate(command); !ok {
+		if ok, reason := c.Policy.evaluate(command, c.literalShell()); !ok {
 			return "", fmt.Errorf("shelltool: command denied: %s", reason)
 		}
 	} else if command == "" {
@@ -266,25 +291,21 @@ func newShellTool(cfg Config, exec executor) agent.Tool {
 			Description: toolDescription,
 			Parameters:  toolParameters,
 		},
-		Call:       call,
-		Permission: cfg.effectivePermission(),
+		Call:                call,
+		Permission:          cfg.effectivePermission(),
+		CallPermission:      cfg.callPermission,
+		MatchApprovalPrefix: cfg.matchApprovalPrefix,
 	}
 }
 
-func defaultExecutor(ctx context.Context, shell string, args []string, workDir string) ([]byte, int, error) {
-	cmd := exec.CommandContext(ctx, shell, args...)
-	if workDir != "" {
-		cmd.Dir = workDir
+func (c Config) execute(ctx context.Context, shell string, args []string, workDir string) ([]byte, int, error) {
+	var output bytes.Buffer
+	wait, err := c.start(ctx, shell, args, workDir, &output)
+	if err != nil {
+		return nil, -1, err
 	}
-	output, err := cmd.CombinedOutput()
-	if err == nil {
-		return output, 0, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return output, exitErr.ExitCode(), nil
-	}
-	return output, -1, err
+	exitCode, err := wait()
+	return output.Bytes(), exitCode, err
 }
 
 // truncateHeadTail 保留前一半与后一半字节,中间插入截断标记;总长度不超过 maxBytes。

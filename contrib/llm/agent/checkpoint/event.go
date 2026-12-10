@@ -39,9 +39,11 @@ const (
 
 // Requirement 是 HITL 暂停时待用户决议的工具审批项(UI 协议)。
 type Requirement struct {
-	ID       string       `json:"id"`
-	ToolCall llm.ToolCall `json:"tool_call"`
-	Source   string       `json:"source,omitempty"`
+	ID           string       `json:"id"`
+	ToolCall     llm.ToolCall `json:"tool_call"`
+	Source       string       `json:"source,omitempty"`
+	Preview      string       `json:"preview,omitempty"`
+	PreviewError string       `json:"preview_error,omitempty"`
 }
 
 // Event 是一条 append-only checkpoint / UI 事件。

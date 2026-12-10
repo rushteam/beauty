@@ -13,7 +13,7 @@ func splitCommand(cmd string) (segments []string, opaque bool) {
 		double bool // 双引号内:$( 与反引号仍是命令替换
 	)
 	flush := func() {
-		if s := strings.TrimSpace(cur.String()); s != "" {
+		if s := strings.Trim(cur.String(), " \t"); s != "" {
 			segments = append(segments, s)
 		}
 		cur.Reset()

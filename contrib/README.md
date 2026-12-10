@@ -60,6 +60,7 @@ cd contrib/gorm && go test ./...
 | [`contrib/llm`](llm) | provider 无关 LLM 客户端:对话/流式/embedding/**工具调用** + Fallback/Retry/Metered/**Guard 护栏** + 多厂商(OpenAI 兼容 / Anthropic / **AWS Bedrock**)+ 薄 **agent 循环**(`llm/agent`,含审批/流式事件/Steer/Hooks + 统一 Agent 接口/**Planner**/**Team 移交**/**Parallel 并发**/**BestOfN**/**VerifyLoop** 编排 + 工具参数 **JSON 容错**/运行内**上下文压缩**(含**停滞守卫**)/**输出 Schema 校验**/**工具参数校验**/**层级预算 BudgetPool**/消息合并)+ **会话记忆** + **Agent Skills** | 无(纯 stdlib) |
 | [`contrib/llmsession`](llmsession) | `llm/agent/session.Store` 的 SQLite / Redis 实现 | modernc.org/sqlite、go-redis |
 | [`contrib/llmcheckpoint`](llmcheckpoint) | `llm/agent` RunStore / CheckpointStore 的 SQLite / Redis 持久化 | llm + modernc.org/sqlite、go-redis |
+| [`contrib/llmsandbox`](llmsandbox) | 可接入 `shelltool` 的操作系统工作区隔离，支持只读和工作区可写模式 | Go 标准库、macOS Seatbelt 或 Linux bubblewrap |
 | [`contrib/llmservice`](llmservice) | 胶水:把 llm/agent 包装为 beauty.Service;worker 池 + SSE HTTP + MQ 消费 + 分布式锁/亲和路由 | llm + beauty core |
 | [`contrib/agones`](agones) | Agones GameServer 生命周期 × `pkg/game/gameroom`(Ready/Drain/Shutdown + WatchContext);`Roster` 按名字登记多 Fleet,分配时带上 namespace | agones.dev/agones |
 | [`contrib/vector`](vector) | 向量存储 / RAG 语义检索:Store 接口 + 内存实现,配 llm 搭 RAG | 无(纯 stdlib) |

@@ -37,6 +37,9 @@ var ErrPaused = errors.New("agent: run paused; call Continue with resolutions")
 type Requirement struct {
 	ID       string
 	ToolCall llm.ToolCall
+	// Preview 是工具生成的人工审批预览，例如统一 diff。
+	Preview      string `json:",omitempty"`
+	PreviewError string `json:",omitempty"`
 	// Source 标明需求来自何处:"" 表示本 Runner;嵌套时为 "tool:name" / "chain:step" / "team:member" / "parallel:i"。
 	Source string
 }
@@ -47,6 +50,10 @@ type Resolution struct {
 	Approved bool
 	Reason   string          // 拒绝时作为工具结果喂回模型;工作流关口用作 Answer.Comment
 	Data     json.RawMessage // 可选补充数据;工作流关口映射到 Answer.Data(修改后的参数等)
+	// ForSession 允许当前显式会话内的相同调用。带审批预览的工具仅支持单次批准。
+	ForSession bool `json:"for_session,omitempty"`
+	// CommandPrefix 与 ForSession 一起使用，将授权扩展到匹配的命令参数前缀。
+	CommandPrefix []string `json:"command_prefix,omitempty"`
 }
 
 // RunOutcome 是 Agent.Run / Continue 的统一结果。

@@ -14,12 +14,22 @@ import (
 //
 // 这是策略适配器,不进 Runner 核心。适合脚本/测试;产品路径应显式 Continue。
 func SyncHITL(inner Agent, approve func(ctx context.Context, tc llm.ToolCall) (Resolution, error)) Agent {
+	if approve == nil {
+		return SyncHITLRequirements(inner, nil)
+	}
+	return SyncHITLRequirements(inner, func(ctx context.Context, rq Requirement) (Resolution, error) {
+		return approve(ctx, rq.ToolCall)
+	})
+}
+
+// SyncHITLRequirements 与 SyncHITL 相同，但审批器同时收到预览和预览错误。
+func SyncHITLRequirements(inner Agent, approve func(context.Context, Requirement) (Resolution, error)) Agent {
 	return &syncHITL{inner: inner, approve: approve}
 }
 
 type syncHITL struct {
 	inner   Agent
-	approve func(ctx context.Context, tc llm.ToolCall) (Resolution, error)
+	approve func(context.Context, Requirement) (Resolution, error)
 }
 
 func (s *syncHITL) Info() Info { return s.inner.Info() }
@@ -51,7 +61,7 @@ func (s *syncHITL) loopIter(ctx context.Context, seq iter.Seq2[Event, error]) it
 				}
 				resolutions := make([]Resolution, 0, len(out.Requirements))
 				for _, rq := range out.Requirements {
-					res, err := s.approve(ctx, rq.ToolCall)
+					res, err := s.approve(ctx, rq)
 					if err != nil {
 						err = fmt.Errorf("agent: sync HITL for %q: %w", rq.ToolCall.Name, err)
 						yield(Event{}, err)

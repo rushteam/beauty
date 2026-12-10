@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -38,6 +39,12 @@ type Tool struct {
 	Def        llm.ToolDef
 	Call       func(ctx context.Context, args json.RawMessage) (string, error)
 	Permission Permission
+	// CallPermission 为单次调用给出工具权限。Runner.Policy 仍可收紧结果。
+	CallPermission func(args json.RawMessage) Permission
+	// ApprovalPreview 为人工审批生成预览。Continue 执行前会重新核对。
+	ApprovalPreview func(ctx context.Context, args json.RawMessage) (string, error)
+	// MatchApprovalPrefix 由工具解释并验证调用参数中的命令前缀。
+	MatchApprovalPrefix func(args json.RawMessage, prefix []string) bool
 }
 
 // Func 是构造 Tool 的便捷函数(默认 PermitAllow)。
@@ -368,6 +375,9 @@ type Runner struct {
 	// nil 时不启用(每次都要求审批)。
 	ApprovalRules *ApprovalStore
 
+	// sessionApprovals 只在显式标识的会话中生效。
+	sessionApprovals sessionApprovalStore
+
 	// Policy 工具准入策略(Allow/Deny/Ask + Mode)。与 Tool.Permission 取更严者;
 	// Ask 接到现有 HITL(Pause/Continue)。Deny 工具不会广告给模型。
 	Policy *ToolPolicy
@@ -520,7 +530,7 @@ func remapRequirements(reqs []Requirement, source string) []Requirement {
 	return out
 }
 
-func (r *Runner) askRequirements(byName map[string]Tool, tcs []llm.ToolCall) []Requirement {
+func (r *Runner) askRequirements(ctx context.Context, byName map[string]Tool, tcs []llm.ToolCall) []Requirement {
 	var reqs []Requirement
 	for i, tc := range tcs {
 		t, ok := byName[tc.Name]
@@ -531,15 +541,24 @@ func (r *Runner) askRequirements(byName map[string]Tool, tcs []llm.ToolCall) []R
 			perm = r.Policy.Decide(tc)
 		}
 		if perm == PermitAsk {
-			// Standing rules 自动放行:匹配时跳过审批
-			if r.ApprovalRules != nil && r.ApprovalRules.IsApproved(tc) {
+			if r.approved(ctx, t, tc) {
 				continue
 			}
 			id := tc.ID
 			if id == "" {
 				id = fmt.Sprintf("ask-%d", i)
 			}
-			reqs = append(reqs, Requirement{ID: id, ToolCall: tc})
+			tc.Arguments = slices.Clone(tc.Arguments)
+			rq := Requirement{ID: id, ToolCall: tc}
+			if t.ApprovalPreview != nil {
+				preview, err := t.ApprovalPreview(ctx, tc.Arguments)
+				if err != nil {
+					rq.PreviewError = err.Error()
+				} else {
+					rq.Preview = preview
+				}
+			}
+			reqs = append(reqs, rq)
 		}
 	}
 	return reqs
@@ -633,9 +652,18 @@ func (r *Runner) execToolCalls(ctx context.Context, step int, byName map[string]
 func (r *Runner) execOne(ctx context.Context, step int, byName map[string]Tool, tc llm.ToolCall, ask map[string]Requirement, byRes map[string]Resolution, idx int, emit func(Event)) toolOutcome {
 	// BeforeTool: 动态 gate + 参数改写(waterfall)。
 	if r.Hooks.BeforeTool != nil {
+		originalID := tc.ID
+		id := originalID
+		if id == "" {
+			id = fmt.Sprintf("ask-%d", idx)
+		}
+		tc.Arguments = slices.Clone(tc.Arguments)
 		perm, err := r.Hooks.BeforeTool(ctx, step, &tc)
 		if err != nil {
 			return toolOutcome{tc: tc, fatal: err}
+		}
+		if _, pending := ask[id]; pending && tc.ID != originalID {
+			return toolOutcome{tc: tc, fatal: errors.New("agent: tool call ID changed after approval")}
 		}
 		switch perm {
 		case PermitDeny:
@@ -672,30 +700,30 @@ func (r *Runner) execOne(ctx context.Context, step int, byName map[string]Tool, 
 
 func (r *Runner) effectivePerm(t Tool, tc llm.ToolCall) Permission {
 	perm := t.Permission
+	if t.CallPermission != nil {
+		perm = t.CallPermission(tc.Arguments)
+	}
 	if r.Policy != nil {
 		perm = stricterPerm(perm, r.Policy.Decide(tc))
 	}
 	return perm
 }
 
-func (r *Runner) dispatch(ctx context.Context, byName map[string]Tool, tc llm.ToolCall, _ map[string]Requirement, byRes map[string]Resolution, idx int) (result string, fatal error) {
+func (r *Runner) dispatch(ctx context.Context, byName map[string]Tool, tc llm.ToolCall, ask map[string]Requirement, byRes map[string]Resolution, idx int) (result string, fatal error) {
 	t, ok := byName[tc.Name]
 	if !ok {
 		return fmt.Sprintf("error: unknown tool %q", tc.Name), nil
 	}
 	perm := r.effectivePerm(t, tc)
-	switch perm {
-	case PermitDeny:
+	if perm == PermitDeny {
 		return fmt.Sprintf("工具 %q 被策略拒绝(deny),不可调用", tc.Name), nil
-	case PermitAsk:
-		id := tc.ID
-		if id == "" {
-			id = fmt.Sprintf("ask-%d", idx)
-		}
-		if byRes == nil {
-			// 不应在未暂停路径执行到 Ask(原子暂停已拦截);防御性拒绝。
-			return fmt.Sprintf("工具 %q 需要审批但未提供决议", tc.Name), nil
-		}
+	}
+	id := tc.ID
+	if id == "" {
+		id = fmt.Sprintf("ask-%d", idx)
+	}
+	var grant *sessionGrant
+	if rq, pending := ask[id]; pending {
 		res, ok := byRes[id]
 		if !ok {
 			return "", fmt.Errorf("agent: missing resolution for %q", id)
@@ -707,6 +735,29 @@ func (r *Runner) dispatch(ctx context.Context, byName map[string]Tool, tc llm.To
 			}
 			return msg, nil
 		}
+		if rq.ToolCall.Name != tc.Name || !sameArguments(rq.ToolCall.Arguments, tc.Arguments) {
+			return "error: tool call changed after approval", nil
+		}
+		if t.ApprovalPreview != nil {
+			preview, err := t.ApprovalPreview(ctx, tc.Arguments)
+			if err != nil {
+				return "error: " + err.Error(), nil
+			}
+			if rq.PreviewError != "" || rq.Preview != preview {
+				return "error: approval preview changed; request a new approval", nil
+			}
+		} else if rq.Preview != "" || rq.PreviewError != "" {
+			return "error: tool approval preview is unavailable", nil
+		}
+		if res.ForSession || len(res.CommandPrefix) > 0 {
+			var err error
+			grant, err = r.newSessionGrant(ctx, t, tc, res)
+			if err != nil {
+				return "error: " + err.Error(), nil
+			}
+		}
+	} else if perm == PermitAsk && !r.approved(ctx, t, tc) {
+		return fmt.Sprintf("工具 %q 需要审批但未提供决议", tc.Name), nil
 	}
 	args := tc.Arguments
 	if r.RepairToolArgs && len(args) > 0 && !json.Valid(args) {
@@ -730,6 +781,9 @@ func (r *Runner) dispatch(ctx context.Context, byName map[string]Tool, tc llm.To
 			return "", np
 		}
 		return "error: " + err.Error(), nil
+	}
+	if grant != nil {
+		r.sessionApprovals.add(grant)
 	}
 	return out, nil
 }

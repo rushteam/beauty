@@ -209,6 +209,9 @@ func (r *Runner) continueLoop(ctx context.Context, runID string, resolutions []R
 		return outcomeError(runID, nil, nil, fmt.Errorf("agent: runID %q is kind %q, not runner", runID, snap.Kind))
 	}
 
+	if snap.ApprovalSession != "" && snap.ApprovalSession != r.approvalSession(ctx) {
+		return outcomeError(runID, nil, snap.Messages, errors.New("agent: run belongs to another approval session"))
+	}
 	r.appendCheckpoint(ctx, runID, checkpoint.NewEvent(checkpoint.TypeRunResumed, runID))
 
 	if snap.ChildRunID != "" && len(snap.PendingTCs) == 0 {
@@ -412,14 +415,15 @@ func (r *Runner) runLoop(ctx context.Context, runID string, req llm.Request, msg
 			Source:    llm.SourceModel,
 		})
 
-		if reqs := r.askRequirements(byName, resp.ToolCalls); len(reqs) > 0 {
+		if reqs := r.askRequirements(ctx, byName, resp.ToolCalls); len(reqs) > 0 {
 			snap := &RunSnapshot{
-				Kind:         "runner",
-				Request:      req,
-				Messages:     cloneMessages(msgs),
-				PendingTCs:   append([]llm.ToolCall{}, resp.ToolCalls...),
-				Requirements: reqs,
-				Step:         step,
+				Kind:            "runner",
+				Request:         req,
+				Messages:        cloneMessages(msgs),
+				PendingTCs:      append([]llm.ToolCall{}, resp.ToolCalls...),
+				Requirements:    reqs,
+				Step:            step,
+				ApprovalSession: r.approvalSession(ctx),
 			}
 			r.checkpointPaused(ctx, runID, nil, step, resp, reqs)
 			if err := r.saveCheckpoint(ctx, runID, snap); err != nil {

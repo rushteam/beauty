@@ -88,7 +88,10 @@ func (r *Runner) appendCheckpoint(ctx context.Context, runID string, events ...c
 func requirementsToUI(reqs []Requirement) []checkpoint.Requirement {
 	out := make([]checkpoint.Requirement, len(reqs))
 	for i, rq := range reqs {
-		out[i] = checkpoint.Requirement{ID: rq.ID, ToolCall: rq.ToolCall, Source: rq.Source}
+		out[i] = checkpoint.Requirement{
+			ID: rq.ID, ToolCall: rq.ToolCall, Source: rq.Source,
+			Preview: rq.Preview, PreviewError: rq.PreviewError,
+		}
 	}
 	return out
 }

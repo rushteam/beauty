@@ -242,7 +242,7 @@ func (m *Manager) RunIter(ctx context.Context, id string, a agent.Agent, req llm
 		var runID string
 		var log turnLog
 
-		for ev, err := range a.Run(ctx, full) {
+		for ev, err := range a.Run(agent.WithApprovalSession(ctx, id), full) {
 			if err != nil {
 				yield(ev, err)
 				return
@@ -326,7 +326,7 @@ func (m *Manager) ContinueIter(ctx context.Context, id string, a agent.Agent, re
 		var final *llm.Response
 		var runID string
 		var log turnLog
-		for ev, err := range a.Continue(ctx, sess.PendingRunID, resolutions) {
+		for ev, err := range a.Continue(agent.WithApprovalSession(ctx, id), sess.PendingRunID, resolutions) {
 			if err != nil {
 				yield(ev, err)
 				return

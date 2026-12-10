@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,11 +71,12 @@ type RunSnapshot struct {
 	EventCount int
 
 	// runner
-	Request      llm.Request
-	Messages     []llm.Message
-	PendingTCs   []llm.ToolCall // 本轮全部 tool_calls(原子暂停,尚未执行)
-	Requirements []Requirement
-	Step         int
+	Request         llm.Request
+	Messages        []llm.Message
+	PendingTCs      []llm.ToolCall // 本轮全部 tool_calls(原子暂停,尚未执行)
+	Requirements    []Requirement
+	Step            int
+	ApprovalSession string // 暂停时显式标识的会话
 
 	// 嵌套子 run(AgentAsTool / chain step / team member / parallel branch)
 	ChildRunID  string
@@ -243,10 +245,16 @@ func cloneSnapshot(s *RunSnapshot) *RunSnapshot {
 	if s.PendingTCs != nil {
 		out.PendingTCs = make([]llm.ToolCall, len(s.PendingTCs))
 		copy(out.PendingTCs, s.PendingTCs)
+		for i := range out.PendingTCs {
+			out.PendingTCs[i].Arguments = slices.Clone(s.PendingTCs[i].Arguments)
+		}
 	}
 	if s.Requirements != nil {
 		out.Requirements = make([]Requirement, len(s.Requirements))
 		copy(out.Requirements, s.Requirements)
+		for i := range out.Requirements {
+			out.Requirements[i].ToolCall.Arguments = slices.Clone(s.Requirements[i].ToolCall.Arguments)
+		}
 	}
 	if s.HandoffWindow != nil {
 		out.HandoffWindow = append([]string{}, s.HandoffWindow...)

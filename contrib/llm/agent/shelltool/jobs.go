@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"slices"
 	"strconv"
 	"sync"
@@ -21,7 +20,6 @@ const (
 	defaultMaxWait      = 25 * time.Second
 	defaultKeepFinished = 32
 	defaultTailBytes    = 4096
-	waitDelay           = 2 * time.Second
 )
 
 // 任务状态。
@@ -48,7 +46,7 @@ type JobsConfig struct {
 // 查看输出、shell_kill 终止、shell_list 列出。任务跨工具调用和多轮对话存活,Close 时全部终止;
 // 进程不跨重启保留。每个 agent(或会话)应持有独立的 Jobs,任务只对创建它的实例可见。
 //
-// 任务以独立进程组启动(Unix),终止时连同它派生的子进程一起结束。
+// Unix 宿主执行使用独立进程组，终止时连同派生进程一起结束。配置 Sandbox 时由执行器处理取消。
 type Jobs struct {
 	cfg       JobsConfig
 	shell     string
@@ -85,6 +83,7 @@ type job struct {
 
 // NewJobs 创建任务管理器。用完调用 Close 终止仍在运行的任务。
 func NewJobs(cfg JobsConfig) *Jobs {
+	cfg.ShellArgs = slices.Clone(cfg.ShellArgs)
 	if cfg.MaxJobs <= 0 {
 		cfg.MaxJobs = defaultMaxJobs
 	}
@@ -107,15 +106,10 @@ func NewJobs(cfg JobsConfig) *Jobs {
 
 // Close 终止所有运行中的任务并等待其退出。可重复调用。
 func (j *Jobs) Close() error {
+	j.cancel()
 	j.mu.Lock()
 	j.closed = true
-	for _, jb := range j.jobs {
-		if !isDone(jb) {
-			jb.killed = true
-		}
-	}
 	j.mu.Unlock()
-	j.cancel()
 	j.wg.Wait()
 	return nil
 }
@@ -128,7 +122,7 @@ func (j *Jobs) Start(command string) (string, error) {
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.closed {
+	if j.closed || j.base.Err() != nil {
 		return "", errors.New("shelltool: jobs closed")
 	}
 	running := 0
@@ -159,44 +153,34 @@ func (j *Jobs) Start(command string) (string, error) {
 		cancel:  cancel,
 		done:    make(chan struct{}),
 	}
-	cmd := exec.CommandContext(ctx, j.shell, append(slices.Clone(j.shellArgs), command)...)
-	cmd.Dir = j.cfg.WorkDir
-	cmd.Stdout = jb.out
-	cmd.Stderr = jb.out
-	cmd.WaitDelay = waitDelay
-	setProcessGroup(cmd)
-	cmd.Cancel = func() error { return killProcessGroup(cmd) }
-	if err := cmd.Start(); err != nil {
+	wait, err := j.cfg.start(ctx, j.shell, append(slices.Clone(j.shellArgs), command), j.cfg.WorkDir, jb.out)
+	if err != nil {
 		cancel()
 		return "", fmt.Errorf("shelltool: start: %w", err)
 	}
-
 	j.jobs[jb.id] = jb
 	j.order = append(j.order, jb.id)
 	j.evictFinishedLocked()
 	j.wg.Add(1)
-	go j.wait(ctx, jb, cmd)
+	go j.wait(ctx, jb, wait)
 	return jb.id, nil
 }
 
-func (j *Jobs) wait(ctx context.Context, jb *job, cmd *exec.Cmd) {
+func (j *Jobs) wait(ctx context.Context, jb *job, wait func() (int, error)) {
 	defer j.wg.Done()
-	err := cmd.Wait()
+	exitCode, err := wait()
 	j.mu.Lock()
-	killed := jb.killed
+	killed := jb.killed || j.base.Err() != nil
 	j.mu.Unlock()
 	jb.ended = time.Now()
 	jb.exitCode = -1
-	var exitErr *exec.ExitError
 	switch {
 	case killed:
 		jb.state = JobKilled
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		jb.state = JobTimeout
 	case err == nil:
-		jb.state, jb.exitCode = JobExited, 0
-	case errors.As(err, &exitErr) && exitErr.ExitCode() >= 0:
-		jb.state, jb.exitCode = JobExited, exitErr.ExitCode()
+		jb.state, jb.exitCode = JobExited, exitCode
 	default:
 		jb.state, jb.errMsg = JobFailed, err.Error()
 	}
@@ -370,7 +354,9 @@ func (j *Jobs) Tools() []agent.Tool {
 				Description: "在后台启动 shell 命令并立即返回 job_id,适合构建、测试、开发服务器等耗时命令。之后用 shell_poll/shell_wait 查看输出。",
 				Parameters:  toolParameters,
 			},
-			Permission: j.cfg.effectivePermission(),
+			Permission:          j.cfg.effectivePermission(),
+			CallPermission:      j.cfg.callPermission,
+			MatchApprovalPrefix: j.cfg.matchApprovalPrefix,
 			Call: func(_ context.Context, args json.RawMessage) (string, error) {
 				var in shellInput
 				if err := decode(args, &in); err != nil {

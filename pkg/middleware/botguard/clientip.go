@@ -21,6 +21,37 @@ func TrustedProxyIP(header string, trusted ...string) (func(*http.Request) strin
 	if len(trusted) == 0 {
 		return nil, fmt.Errorf("botguard: TrustedProxyIP needs at least one trusted proxy")
 	}
+	prefixes, err := parseTrustedPeers(trusted)
+	if err != nil {
+		return nil, err
+	}
+
+	return func(r *http.Request) string {
+		remote := defaultClientIP(r)
+		ra, err := netip.ParseAddr(remote)
+		if err != nil || !containsPeer(prefixes, ra.Unmap()) {
+			return remote
+		}
+		var hops []string
+		for _, v := range r.Header.Values(header) {
+			hops = append(hops, strings.Split(v, ",")...)
+		}
+		client := ra.Unmap()
+		for i := len(hops) - 1; i >= 0; i-- {
+			a, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+			if err != nil {
+				break
+			}
+			client = a.Unmap()
+			if !containsPeer(prefixes, client) {
+				break
+			}
+		}
+		return client.String()
+	}, nil
+}
+
+func parseTrustedPeers(trusted []string) ([]netip.Prefix, error) {
 	prefixes := make([]netip.Prefix, 0, len(trusted))
 	for _, t := range trusted {
 		t = strings.TrimSpace(t)
@@ -35,38 +66,16 @@ func TrustedProxyIP(header string, trusted ...string) (func(*http.Request) strin
 		a = a.Unmap()
 		prefixes = append(prefixes, netip.PrefixFrom(a, a.BitLen()))
 	}
-	isTrusted := func(a netip.Addr) bool {
-		for _, p := range prefixes {
-			if p.Contains(a) {
-				return true
-			}
-		}
-		return false
-	}
+	return prefixes, nil
+}
 
-	return func(r *http.Request) string {
-		remote := defaultClientIP(r)
-		ra, err := netip.ParseAddr(remote)
-		if err != nil || !isTrusted(ra.Unmap()) {
-			return remote
+func containsPeer(prefixes []netip.Prefix, addr netip.Addr) bool {
+	for _, prefix := range prefixes {
+		if prefix.Contains(addr) {
+			return true
 		}
-		var hops []string
-		for _, v := range r.Header.Values(header) {
-			hops = append(hops, strings.Split(v, ",")...)
-		}
-		client := ra.Unmap()
-		for i := len(hops) - 1; i >= 0; i-- {
-			a, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
-			if err != nil {
-				break
-			}
-			client = a.Unmap()
-			if !isTrusted(client) {
-				break
-			}
-		}
-		return client.String()
-	}, nil
+	}
+	return false
 }
 
 func defaultClientIP(r *http.Request) string {

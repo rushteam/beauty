@@ -80,7 +80,7 @@ mux.Handle("/api/", g.Middleware()(api))
 // 前端：await BotGuard.init(); BotGuard.fetch('/api/items', {...})
 ```
 
-完整示例见 `examples/botguard`。
+完整示例见 [examples/botguard](../../examples/botguard/README.md)，含可信网关 JA4 / HTTP/2 指纹接入。
 
 ### ✍️ gRPC 请求签名 (`grpcsign/`)
 内网服务间一元调用的 HMAC-SHA256 签名:客户端拦截器签名,服务端拦截器验签并用 `kvstore.SetNX` 拒绝重放。

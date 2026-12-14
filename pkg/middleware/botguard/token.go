@@ -98,6 +98,7 @@ func (g *Guard) TokenHandler() http.Handler {
 		}
 		if mode := g.Mode(); mode != ModeOff {
 			s := &Signals{IP: g.o.clientIP(r), Fingerprint: req.Fingerprint, UserAgent: r.UserAgent()}
+			g.addGatewayFingerprints(r, s)
 			if g.o.issueGate != nil && g.o.issueGate(r, s) != nil && mode == ModeEnforce {
 				writeJSON(w, http.StatusForbidden, map[string]string{"code": "denied"})
 				return

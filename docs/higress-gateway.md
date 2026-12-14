@@ -17,6 +17,14 @@ beauty 微服务集群的统一流量入口，实现自动服务发现、协议�
 
 ---
 
+## 接入客户端指纹与签名防重放
+
+[BotGuard 网关示例](../examples/botguard/README.md)演示如何在终止客户端 TLS 的入口采集 JA4 和 HTTP/2 指纹，供 Beauty 的签发准入、风险评分和签名防重放中间件使用。
+
+保留 Higress 路由时，可让采集代理终止外部 TLS，再转发到私有 Higress 入口。Beauty 信任的是与它直连的 Higress 地址，因此该入口只能接收受控采集代理的流量。若同一 Higress 接受公网请求，公网监听器必须在转发前清除这两个头，且不得绕过私有入口的访问限制。
+
+若部署的 Higress 数据面支持 Envoy TLS Inspector 的 JA4 功能，可以直接在外部 TLS listener 启用 `enable_ja4_fingerprinting`，并通过对应路由的 `request_headers_to_add` 以 `OVERWRITE_IF_EXISTS_OR_ADD` 写入 `x-tls-ja4: %TLS_JA4_FINGERPRINT%`。同时移除公网请求原带的 `x-http2-akamai`。确认 formatter 和 listener 设置已出现在目标实例的生效配置中。常规 HTTP/Wasm 过滤器接收的是解码后的请求，完整 HTTP/2 指纹仍需在首个接收客户端 HTTP/2 帧的入口采集。[Envoy TLS Inspector](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/listener/tls_inspector/v3/tls_inspector.proto) · [Envoy HTTP/2 指纹跟踪](https://github.com/envoyproxy/envoy/issues/48679)
+
 ## 前置条件
 
 - Higress 2.x+（推荐 standalone 模式快速体验，或 K8s 部署）

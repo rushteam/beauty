@@ -17,6 +17,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"strings"
 
 	"github.com/rushteam/beauty"
 	"github.com/rushteam/beauty/pkg/middleware/botguard"
@@ -35,18 +37,36 @@ func main() {
 	masterKey := make([]byte, 32) // 生产环境从 KMS / 配置中心读取，各实例一致
 	_, _ = rand.Read(masterKey)
 
-	g, err := botguard.New(store, masterKey,
+	opts := []botguard.Option{
 		botguard.WithOnVerdict(func(r *http.Request, v *botguard.Verdict) {
+			var fingerprints botguard.GatewayFingerprints
+			if v.Signals != nil {
+				fingerprints = v.Signals.Gateway
+			}
 			slog.Info("botguard", "path", r.URL.Path, "action", v.Action.String(),
+				"has_ja4", fingerprints.JA4 != "", "has_http2", fingerprints.HTTP2 != "",
 				"failure", v.Failure, "score", v.Score, "reasons", v.Reasons, "cleared", v.Cleared)
 		}),
 		botguard.WithDeceive(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, map[string]any{"items": []string{"sample-1", "sample-2"}})
 		})),
-		// 反向代理后：ipFn, _ := botguard.TrustedProxyIP("", "10.0.0.0/8")，再加 botguard.WithClientIP(ipFn)
 		botguard.WithIssueGate(botguard.DenyBotUserAgent),
 		botguard.WithPoWDifficulty(botguard.ScaledPoW(14, 20, 10)),
-	)
+	}
+	trustedProxies := os.Getenv("BOTGUARD_TRUSTED_PROXIES")
+	if trustedProxies != "" {
+		peers := strings.Split(trustedProxies, ",")
+		fingerprints, err := botguard.WithTrustedGatewayFingerprints(peers...)
+		if err != nil {
+			panic(err)
+		}
+		clientIP, err := botguard.TrustedProxyIP("", peers...)
+		if err != nil {
+			panic(err)
+		}
+		opts = append(opts, fingerprints, botguard.WithClientIP(clientIP))
+	}
+	g, err := botguard.New(store, masterKey, opts...)
 	if err != nil {
 		panic(err)
 	}
@@ -65,22 +85,24 @@ func main() {
 	root.Handle("GET /_botguard/sdk.js", botguard.SDKHandler())
 	root.Handle("POST /_botguard/token", g.TokenHandler())
 	root.Handle("/api/", g.Middleware()(api))
-	root.HandleFunc("POST /admin/mode", func(w http.ResponseWriter, r *http.Request) {
-		modes := map[string]botguard.Mode{"enforce": botguard.ModeEnforce, "monitor": botguard.ModeMonitor, "off": botguard.ModeOff}
-		m, ok := modes[r.URL.Query().Get("m")]
-		if !ok {
-			http.Error(w, "m must be enforce|monitor|off", http.StatusBadRequest)
-			return
-		}
-		g.SetMode(m)
-		writeJSON(w, map[string]string{"mode": r.URL.Query().Get("m")})
-	})
+	if trustedProxies == "" {
+		root.HandleFunc("POST /admin/mode", func(w http.ResponseWriter, r *http.Request) {
+			modes := map[string]botguard.Mode{"enforce": botguard.ModeEnforce, "monitor": botguard.ModeMonitor, "off": botguard.ModeOff}
+			m, ok := modes[r.URL.Query().Get("m")]
+			if !ok {
+				http.Error(w, "m must be enforce|monitor|off", http.StatusBadRequest)
+				return
+			}
+			g.SetMode(m)
+			writeJSON(w, map[string]string{"mode": r.URL.Query().Get("m")})
+		})
+	}
 
-	app := beauty.New(beauty.WithWebServer(":8291", root,
+	app := beauty.New(beauty.WithWebServer("127.0.0.1:8291", root,
 		webserver.WithServiceName("botguard-demo"),
 		webserver.WithMiddleware(recovery.HTTPMiddleware()),
 	))
-	fmt.Println("open http://localhost:8291")
+	fmt.Println("open http://127.0.0.1:8291")
 	if err := app.Start(context.Background()); err != nil {
 		panic(err)
 	}

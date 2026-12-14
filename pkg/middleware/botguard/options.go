@@ -20,8 +20,9 @@ type options struct {
 	signHeader  string
 	powHeader   string
 
-	skipPrefixes []string
-	clientIP     func(*http.Request) string
+	skipPrefixes        []string
+	clientIP            func(*http.Request) string
+	gatewayFingerprints func(*http.Request) GatewayFingerprints
 
 	rules       []Rule
 	challengeAt int
@@ -180,7 +181,7 @@ func WithIssueRateLimits(limits ...RateLimit) Option {
 }
 
 // WithIssueGate 签发令牌前的准入检查，返回非 nil 时 TokenHandler 返回 403。
-// Signals 只有 IP、Fingerprint、UserAgent。可用 DenyBotUserAgent，或自行接验证码票据校验。
+// Signals 包含 IP、Fingerprint、UserAgent 及已配置的网关指纹。可用 DenyBotUserAgent，或自行接验证码票据校验。
 func WithIssueGate(fn func(*http.Request, *Signals) error) Option {
 	return func(o *options) { o.issueGate = fn }
 }

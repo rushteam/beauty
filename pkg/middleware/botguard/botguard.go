@@ -350,6 +350,7 @@ func (g *Guard) evaluate(r *http.Request, now time.Time) *Verdict {
 		IPMismatch:          claims.IPNet != "" && claims.IPNet != g.ipPrefix(ip),
 		TokenAge:            v.TokenAge,
 	}
+	g.addGatewayFingerprints(r, s)
 	g.applyRateLimits(ctx, r, s, o.rateLimits, "r", now)
 	v.Signals = s
 	for _, rule := range o.rules {

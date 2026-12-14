@@ -29,6 +29,8 @@ type Signals struct {
 	Fingerprint string
 	UserAgent   string
 	IP          string
+	// Gateway 由可信网关提供；未配置或采集不到时对应字段为空。
+	Gateway GatewayFingerprints
 	// FingerprintMismatch 签名中的指纹与令牌签发时绑定的指纹不一致（令牌被转移到其他设备）。
 	FingerprintMismatch bool
 	// IPMismatch 当前 IP 与令牌签发时不在同一网段。移动网络下较常见，宜低权重。

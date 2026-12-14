@@ -1,0 +1,457 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>多人语音房</title>
+  <style>
+    :root { color: #142b25; background: #f2f6f4; font: 1rem/1.5 system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { max-width: 46rem; margin: clamp(1.5rem, 7vw, 4.5rem) auto; padding: 0 1rem; }
+    h1 { margin: 0; font-size: clamp(1.75rem, 5vw, 2.5rem); letter-spacing: -.035em; }
+    h2 { margin: 0 0 .8rem; font-size: 1.1rem; }
+    #status { min-height: 1.5rem; margin: .35rem 0 1.25rem; color: #465e54; }
+    .card { padding: clamp(1rem, 4vw, 1.5rem); border: 1px solid #d7e3dd; border-radius: 1rem; background: white; }
+    .room-top, .actions, .join-fields { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
+    .room-top { justify-content: space-between; }
+    .room-top p { margin: 0; }
+    .room-top strong { display: block; font-family: ui-monospace, monospace; font-size: .875rem; overflow-wrap: anywhere; }
+    .room-top span, label { color: #465e54; }
+    .actions { margin: 1rem 0 1.35rem; padding-bottom: 1.1rem; border-bottom: 1px solid #e4ece7; }
+    label { display: block; margin-bottom: .35rem; }
+    form { margin-top: 1.1rem; }
+    button, input { min-height: 2.65rem; font: inherit; border: 1px solid #cadaD1; border-radius: .6rem; padding: .4rem .7rem; }
+    button { cursor: pointer; color: #163b2e; background: #f1f7f3; }
+    button:disabled { opacity: .55; cursor: default; }
+    .primary { color: white; background: #145c43; border-color: #145c43; }
+    #close-room { color: #952a33; background: #fff4f4; border-color: #ebc8ca; }
+    input { flex: 1 1 14rem; min-width: 0; max-width: 100%; color: inherit; }
+    a { color: #126247; text-underline-offset: .2em; }
+    #members { display: grid; gap: .5rem; padding: 0; margin: 0; list-style: none; }
+    .member { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; min-height: 3.5rem; padding: .5rem .65rem; border: 1px solid #e4ece7; border-radius: .65rem; }
+    .identity { flex: 1 1 9rem; min-width: 0; }
+    .presence { border-radius: 1rem; padding: .18rem .55rem; background: #f4ede1; color: #71511b; font-size: .82rem; }
+    .presence.online { background: #e7f4ea; color: #205b3b; }
+    .audio-toggle { min-width: 5.5rem; }
+  </style>
+</head>
+<body>
+  <h1>多人语音房</h1>
+  <p id="status" role="status"></p>
+  <div id="lobby" class="card">
+    <button id="create" class="primary" type="button">创建房间</button>
+    <form id="join">
+      <label for="room-id">房间号</label>
+      <div class="join-fields">
+        <input id="room-id" required maxlength="26" autocomplete="off" spellcheck="false">
+        <button>加入房间</button>
+      </div>
+    </form>
+  </div>
+  <section id="room" class="card" hidden aria-label="当前房间">
+    <div class="room-top">
+      <p><span>房间号</span><strong id="current-room"></strong></p>
+      <a id="invite" target="_blank" rel="noopener">邀请链接</a>
+    </div>
+    <div class="actions">
+      <button id="mute" type="button" aria-pressed="false">关闭麦克风</button>
+      <button id="leave" type="button" hidden>离开房间</button>
+      <button id="close-room" type="button" hidden>关闭房间</button>
+    </div>
+    <h2>成员</h2>
+    <ul id="members"></ul>
+  </section>
+<script>
+const $ = id => document.getElementById(id);
+const status = message => { $('status').textContent = message; };
+const roomPattern = /^[A-Z2-7]{26}$/;
+const lastRoomKey = 'voice-room:last';
+const sessionKey = roomId => 'voice-room:session:' + roomId;
+const tokenPrefix = roomId => sessionKey(roomId) + ':';
+
+function storage(area, operation) {
+  try { return operation(window[area]); } catch { return undefined; }
+}
+
+const suggestedRoom = new URLSearchParams(location.search).get('room') ||
+  storage('localStorage', data => data.getItem(lastRoomKey));
+if (roomPattern.test(suggestedRoom)) $('room-id').value = suggestedRoom;
+
+let session;
+
+function savedTokens(roomId) {
+  const preferred = storage('sessionStorage', data => data.getItem(sessionKey(roomId)));
+  const prefix = tokenPrefix(roomId);
+  const recent = navigator.locks && storage('localStorage', data => Object.keys(data)
+    .filter(key => key.startsWith(prefix))
+    .sort((a, b) => Number(data.getItem(b)) - Number(data.getItem(a)))
+    .map(key => key.slice(prefix.length)));
+  return [...new Set([preferred, ...(recent || [])].filter(Boolean))];
+}
+
+function holdToken(token) {
+  if (!navigator.locks) return Promise.resolve(() => {});
+  // 关闭页面会释放锁，仍打开的标签页可以各自使用独立会话。
+  return new Promise(resolve => {
+    navigator.locks.request('voice-room:' + token, {ifAvailable: true}, lock => {
+      if (!lock) return resolve(null);
+      return new Promise(release => resolve(release));
+    }).catch(() => resolve(null));
+  });
+}
+
+async function resumeToken(current) {
+  for (const token of current.saved) {
+    const release = await holdToken(token);
+    if (session !== current) {
+      release?.();
+      return;
+    }
+    if (!release) continue;
+    current.token = token;
+    current.release = release;
+    return;
+  }
+}
+
+function remember(current) {
+  storage('sessionStorage', data => data.setItem(sessionKey(current.roomId), current.token));
+  storage('localStorage', data => {
+    data.setItem(tokenPrefix(current.roomId) + current.token, String(Date.now()));
+    data.setItem(lastRoomKey, current.roomId);
+  });
+}
+
+function forget(current, wholeRoom = false) {
+  storage('sessionStorage', data => data.removeItem(sessionKey(current.roomId)));
+  storage('localStorage', data => {
+    const prefix = tokenPrefix(current.roomId);
+    if (!wholeRoom) {
+      data.removeItem(prefix + current.token);
+      return;
+    }
+    for (const key of Object.keys(data)) {
+      if (key.startsWith(prefix)) data.removeItem(key);
+    }
+    if (data.getItem(lastRoomKey) === current.roomId) data.removeItem(lastRoomKey);
+  });
+}
+
+function busy(value) {
+  $('create').disabled = value;
+  $('room-id').disabled = value;
+  $('join').querySelector('button').disabled = value;
+}
+
+async function enter(roomId) {
+  busy(true);
+  let stream;
+  try {
+    status('正在请求麦克风权限…');
+    stream = await navigator.mediaDevices.getUserMedia({audio: true});
+    let token = '';
+    if (!roomId) {
+      const response = await fetch('/api/rooms', {method: 'POST'});
+      if (!response.ok) throw new Error('创建房间失败');
+      ({roomId, token} = await response.json());
+    }
+    const current = {roomId, token, stream, attempt: 0, rows: new Map(), saved: savedTokens(roomId)};
+    session = current;
+    if (!token) await resumeToken(current);
+    if (session !== current) return;
+    $('room-id').value = roomId;
+    $('lobby').hidden = true;
+    $('room').hidden = false;
+    $('current-room').textContent = roomId;
+    $('invite').href = '/?room=' + encodeURIComponent(roomId);
+    $('mute').setAttribute('aria-pressed', 'false');
+    $('mute').textContent = '关闭麦克风';
+    connect(current);
+  } catch (error) {
+    if (session) {
+      end(session, '无法加入房间。' + error.message);
+      return;
+    }
+    stream?.getTracks().forEach(track => track.stop());
+    busy(false);
+    status('无法加入房间。' + error.message);
+  }
+}
+
+function memberRow(member) {
+  const item = document.createElement('li');
+  item.className = 'member';
+  item.dataset.memberId = member.id;
+  const identity = document.createElement('span');
+  identity.className = 'identity';
+  const presence = document.createElement('span');
+  const player = document.createElement('audio');
+  player.autoplay = true;
+  player.hidden = true;
+  const button = document.createElement('button');
+  button.className = 'audio-toggle';
+  button.type = 'button';
+  const updateButton = () => {
+    const playing = !player.muted && !player.paused;
+    button.textContent = playing ? '静音' : '播放';
+    button.setAttribute('aria-label', button.textContent + ' · ' + identity.textContent);
+  };
+  player.onplay = player.onpause = updateButton;
+  button.onclick = () => {
+    player.muted = !player.muted && !player.paused;
+    if (!player.muted) player.play().catch(updateButton);
+    updateButton();
+  };
+  item.append(identity, presence, button, player);
+  return {item, identity, presence, button, player, updateButton};
+}
+
+function syncPlayer(row, stream) {
+  row.button.hidden = !stream;
+  if (row.player.srcObject !== stream) row.player.srcObject = stream;
+  row.updateButton();
+}
+
+function showMembers(current, members) {
+  const ids = new Set(members.map(member => member.id));
+  const remote = current.connection.remote;
+  for (const [id, row] of current.rows) {
+    if (ids.has(id)) continue;
+    remote.delete(row.streamId);
+    syncPlayer(row, null);
+    row.item.remove();
+    current.rows.delete(id);
+  }
+  const list = $('members');
+  let next = list.firstElementChild;
+  for (const member of members) {
+    const row = current.rows.get(member.id) || memberRow(member);
+    current.rows.set(member.id, row);
+    const self = member.id === current.id;
+    row.identity.textContent = (member.owner ? '房主 ' : '成员 ') + member.id.slice(0, 8) + (self ? '（你）' : '');
+    row.presence.className = member.online ? 'presence online' : 'presence';
+    row.presence.textContent = member.online ? '在线' : '等待重连';
+    if (row.streamId !== member.streamId) remote.delete(row.streamId);
+    row.streamId = self ? undefined : member.streamId;
+    syncPlayer(row, remote.get(row.streamId) || null);
+    if (row.item !== next) list.insertBefore(row.item, next);
+    next = row.item.nextElementSibling;
+  }
+}
+
+function closeConnection(current) {
+  const connection = current.connection;
+  current.connection = null;
+  if (!connection) return;
+  clearTimeout(connection.handshake);
+  connection.pc.close();
+  if (connection.socket.readyState < WebSocket.CLOSING) connection.socket.close();
+  for (const row of current.rows.values()) syncPlayer(row, null);
+}
+
+function end(current, message) {
+  if (session !== current) return;
+  session = null;
+  clearTimeout(current.retry);
+  closeConnection(current);
+  current.release?.();
+  current.stream.getTracks().forEach(track => track.stop());
+  $('members').replaceChildren();
+  $('room').hidden = true;
+  $('leave').hidden = true;
+  $('close-room').hidden = true;
+  $('lobby').hidden = false;
+  busy(false);
+  status(message);
+}
+
+function retry(current) {
+  if (session !== current) return;
+  closeConnection(current);
+  $('leave').disabled = true;
+  $('close-room').disabled = true;
+  if (current.departure) {
+    end(current, '连接已断开。');
+    return;
+  }
+  if (current.attempt >= 7) {
+    end(current, '重连超时，请重新加入。');
+    return;
+  }
+  const delay = Math.min(500 * 2 ** current.attempt++, 4000);
+  status('连接中断，正在重连…');
+  current.retry = setTimeout(() => connect(current), delay);
+}
+
+function connect(current) {
+  if (session !== current) return;
+  const pc = new RTCPeerConnection();
+  const url = new URL('/ws/' + encodeURIComponent(current.roomId), location.href);
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const socket = new WebSocket(url);
+  const connection = {socket, pc, remote: new Map()};
+  current.connection = connection;
+  const active = () => session === current && current.connection === connection;
+  const send = message => {
+    if (active() && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+  };
+  const candidates = [];
+  let messages = Promise.resolve();
+
+  if (current.attempt === 0) status('正在连接房间…');
+  connection.handshake = setTimeout(() => {
+    if (active()) retry(current);
+  }, 6000);
+
+  for (const track of current.stream.getTracks()) pc.addTrack(track, current.stream);
+  pc.onicecandidate = ({candidate}) => {
+    if (candidate) send({event: 'candidate', data: candidate});
+  };
+  pc.ontrack = ({streams: [stream]}) => {
+    if (!active() || !stream) return;
+    connection.remote.set(stream.id, stream);
+    for (const row of current.rows.values()) {
+      if (row.streamId === stream.id) syncPlayer(row, stream);
+    }
+    stream.onremovetrack = () => {
+      if (!active() || stream.getAudioTracks().length) return;
+      connection.remote.delete(stream.id);
+      for (const row of current.rows.values()) {
+        if (row.streamId === stream.id) syncPlayer(row, null);
+      }
+    };
+  };
+  pc.onconnectionstatechange = () => {
+    if (!active()) return;
+    if (pc.connectionState === 'failed') retry(current);
+    if (pc.connectionState === 'connected') {
+      current.attempt = 0;
+      status('语音已连接');
+    }
+  };
+
+  socket.onopen = () => send({event: 'join', token: current.token});
+  socket.onclose = () => { if (active()) retry(current); };
+  socket.onmessage = ({data}) => {
+    // SDP 和 ICE 按接收顺序处理，避免多个异步消息同时修改 PeerConnection。
+    messages = messages.then(async () => {
+      if (!active()) return;
+      const message = JSON.parse(data);
+      switch (message.event) {
+        case 'welcome': {
+          clearTimeout(connection.handshake);
+          current.id = message.data.id;
+          current.token = message.data.token;
+          if (!current.release) {
+            const release = await holdToken(current.token);
+            if (session !== current) {
+              release?.();
+              return;
+            }
+            current.release = release;
+          }
+          if (!active()) return;
+          remember(current);
+          showMembers(current, message.data.members);
+          const owner = message.data.members.some(member => member.id === current.id && member.owner);
+          $('leave').hidden = owner;
+          $('close-room').hidden = !owner;
+          $('leave').disabled = false;
+          $('close-room').disabled = false;
+          status('已加入房间，正在连接语音…');
+          await pc.setLocalDescription(await pc.createOffer());
+          send({event: 'offer', data: pc.localDescription.sdp});
+          break;
+        }
+        case 'room.snapshot':
+          showMembers(current, message.data);
+          break;
+        case 'answer':
+        case 'offer':
+          await pc.setRemoteDescription({type: message.event, sdp: message.data});
+          for (const candidate of candidates.splice(0)) await addCandidate(candidate);
+          if (message.event === 'offer') {
+            await pc.setLocalDescription(await pc.createAnswer());
+            send({event: 'answer', data: pc.localDescription.sdp});
+          }
+          break;
+        case 'candidate':
+          if (pc.remoteDescription) await addCandidate(message.data);
+          else candidates.push(message.data);
+          break;
+        case 'room.closed':
+        case 'room.unavailable':
+          forget(current, true);
+          end(current, message.event === 'room.closed' ? '房间已关闭。' : '房间不存在或已关闭。');
+          break;
+        case 'session.expired': {
+          forget(current);
+          if (current.id) {
+            end(current, '会话已过期，请重新加入。');
+            break;
+          }
+          // 过期凭证来自以前的访问。先尝试其余凭证，再以新访客加入。
+          closeConnection(current);
+          current.saved = current.saved.filter(token => token !== current.token);
+          current.release?.();
+          current.release = null;
+          current.token = '';
+          await resumeToken(current);
+          if (session === current) connect(current);
+          break;
+        }
+        case 'session.replaced':
+          end(current, '此会话已在另一条连接恢复。');
+          break;
+        case 'session.left':
+          forget(current);
+          end(current, '已离开房间。');
+          break;
+      }
+    }).catch(() => { if (active()) retry(current); });
+  };
+
+  async function addCandidate(candidate) {
+    try {
+      await pc.addIceCandidate(candidate);
+    } catch (error) {
+      console.debug('忽略不可用的 ICE 候选', error);
+    }
+  }
+}
+
+function depart(event) {
+  const current = session;
+  if (!current) return;
+  const socket = current.connection?.socket;
+  if (socket?.readyState !== WebSocket.OPEN) {
+    end(current, '已断开连接。');
+    return;
+  }
+  current.departure = event;
+  $('leave').disabled = true;
+  $('close-room').disabled = true;
+  socket.send(JSON.stringify({event}));
+}
+
+$('create').onclick = () => enter();
+$('join').onsubmit = event => {
+  event.preventDefault();
+  const roomId = $('room-id').value.trim().toUpperCase();
+  if (roomPattern.test(roomId)) enter(roomId);
+  else status('请输入邀请链接中的房间号。');
+};
+$('leave').onclick = () => depart('leave');
+$('close-room').onclick = () => depart('close');
+window.addEventListener('pagehide', () => { if (session) end(session, ''); });
+$('mute').onclick = () => {
+  const button = $('mute');
+  const muted = button.getAttribute('aria-pressed') !== 'true';
+  session?.stream.getAudioTracks().forEach(track => { track.enabled = !muted; });
+  button.setAttribute('aria-pressed', String(muted));
+  button.textContent = muted ? '打开麦克风' : '关闭麦克风';
+};
+</script>
+</body>
+</html>

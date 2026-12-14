@@ -1,56 +1,25 @@
-# webrtc-voice-room —— 多人实时语音(SFU 会议室)
+# 多人语音房
 
-N 个人互相通话:每个浏览器推自己的麦克风、订阅其他所有人的音频,服务端做**选择性转发**
-(SFU,不混流不转码)。基于 [`pkg/media/webrtc/sfu`](../../pkg/media/webrtc/sfu),信令走
-WebSocket([`pkg/transport/ws`](../../pkg/transport/ws))。
-
-```
-浏览器A ─┐  WS 信令(offer/answer/candidate)   ┌─ 服务端 sfu.Room
-浏览器B ─┼───────────────────────────────────┤  · 收每个人的音轨,Pipe 转发给其他人
-浏览器C ─┘                                     └─ 成员进出 → 服务端发起重协商
-```
-
-这是 WHIP/WHEP([examples/webrtc-whip-whep](../webrtc-whip-whep))覆盖不到的一档:WHIP/WHEP
-是「单路进/单路出」,不处理动态成员;会议室是 **N↔N 且随时进出**,所以需要一条持久信令
-通道 + 服务端重协商。
+两个或更多浏览器可以创建、加入同一个语音房并互相通话。服务端通过 [WebRTC SFU](../../pkg/media/webrtc/sfu) 转发音频，通过 [WebSocket](../../pkg/transport/ws) 传递信令和成员快照。
 
 ## 运行
 
 ```bash
 go run ./examples/webrtc-voice-room
-# 多个浏览器 / 标签页打开 http://localhost:8080/,各自点「加入」即可互相通话
 ```
 
-> 局域网/本机用主机候选即可连通;跨 NAT 要在 `sfu.WithICEServers(...)` 配 STUN/TURN。
-> 点「加入」是必要的用户手势——否则浏览器会拦截带声音的自动播放。
+1. 打开 <http://localhost:8080/>，点击「创建房间」并授权麦克风。
+2. 在第二个浏览器或标签页打开「邀请链接」，点击「加入房间」并授权麦克风。双方应能看到相同的成员列表。收到音频后，可以在对应成员一行播放或静音。用耳机可以避免同机测试时产生回声。
+3. 关闭一个访客标签页，在 30 秒内用同一浏览器重新打开房间并点击「加入房间」。另一个浏览器会先看到该成员「等待重连」，恢复后应看到同一个成员重新在线。
+4. 房主点击「关闭房间」。所有成员收到关房通知，邀请链接随即失效。访客可以先点击「离开房间」，立即从列表移除自己。
 
-## 无 glare 的重协商模型
+## 会话和信令
 
-多人会议最难的是「谁来发 offer」。本示例(与 `pkg/media/webrtc/sfu`)采用固定分工:
+- `POST /api/rooms` 创建房间，返回 `roomId` 和房主私有的 `token`。邀请链接只包含房间号。
+- `GET /ws/{room}` 接收第一条 `{"event":"join","token":""}`。空凭证会创建访客会话，已有会话使用原凭证恢复。服务端在 `welcome` 中返回稳定成员 ID、私有凭证及当前成员快照。
+- 每次成员变化时，`room.snapshot` 推送最新的完整名单。在线成员的 `streamId` 对应 WebRTC 转发的 `MediaStream.id`，用来把音轨挂到所属成员。浏览器自动重连会取得新快照并重新协商音频。
+- 浏览器会保存访客和房主的会话凭证。支持 Web Locks 的浏览器可以在同一地址重开页面后恢复空闲会话，并允许多个标签页独立进房。主动离开、关房或凭证过期会清理相应凭证。
+- 访客断线后有 30 秒恢复窗口，到期从名单移除。房主断线超过 30 秒会关房。每条媒体连接有独立的 SFU ID，会话代际校验防止旧连接或旧任务影响重连后的会话。
+- 客户端每条连接只发一次初始 `offer`。后续的加轨、删轨由 SFU 发起重协商，客户端返回 `answer`。ICE 候选通过同一条 WebSocket 双向传递。
 
-- **客户端只在加入时发一次 offer**(携带自己要推的音轨);
-- **此后所有重协商都由服务端作为 offerer 发起**——有人进/出导致轨道增减时,服务端
-  `CreateOffer` 推给对应客户端,客户端只负责 answer。
-
-客户端永不二次 offer,从根上避免了双方同时 offer 的碰撞(glare)。服务端的 `resync`
-在信令未落定(非 stable)时自动推迟并在 answer 到达后重试。
-
-## 机制 vs 策略
-
-**机制(pkg/media/webrtc/sfu)**:房间成员管理、轨道扇出转发、服务端重协商、trickle ICE。
-`Room.Join` 返回的 `Participant` 只暴露 `HandleSignal`(喂客户端来的信令)与 `Close`(离开)。
-
-**策略(本示例)**:
-
-- **信令承载**:这里用 `pkg/transport/ws`;换成别的传输只要实现「收到消息 → `HandleSignal`,
-  `Room` 回调 `send` → 发出去」即可。
-- **房间划分**:demo 是单一全局房间;多房间按 `?room=` 各建一个 `sfu.Room` 路由。
-- **参会者 id / 鉴权**:demo 用 URL 里的随机 id;正式场景应由鉴权签发稳定 id。
-- **音频 vs 视频**:`Room` 转发任意轨道;本 demo 只 `getUserMedia({audio:true})`。带视频
-  把前端改成 `{audio:true,video:true}` 即可(服务端不用改)。
-- **STUN/TURN、混流(MCU)、主讲人检测、录制**:都在这一层之外。
-
-## 边界
-
-- 纯转发不转码;要混流成单轨(省带宽/兼容电话网关)得在外面接 MCU。
-- 单副本:房间与轨道在进程内存里;多副本要把成员/轨道放到共享层并做级联转发。
+示例以单进程内存维护成员和房间，通过 [delayqueue](../../pkg/orchestration/delayqueue) 执行超时清理。服务重启后需要重建房间。邀请链接持有者可以作为访客入房。远程浏览器访问需要 HTTPS，跨 NAT 可按部署环境通过 `sfu.WithICEServers` 配置 STUN/TURN。

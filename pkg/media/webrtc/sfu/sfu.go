@@ -309,6 +309,10 @@ func (r *Room) resync(attempt int) {
 func (r *Room) syncPeer(p *Participant) (deferredRetry bool) {
 	p.negoMu.Lock()
 	defer p.negoMu.Unlock()
+	// 初始 offer 由客户端发起；收到并应答之前，不抢先发重协商 offer。
+	if p.pc.CurrentRemoteDescription() == nil {
+		return false
+	}
 
 	// 期望:房间里所有「非本人」的轨道。
 	r.mu.Lock()
@@ -328,9 +332,13 @@ func (r *Room) syncPeer(p *Participant) (deferredRetry bool) {
 		}
 	}
 
+	stable := p.pc.SignalingState() == pion.SignalingStateStable
 	changed := false
 	for id, s := range existing { // 移除已离场的
 		if _, ok := desired[id]; !ok {
+			if !stable {
+				return true // 上一轮协商落定后再变更轨道。
+			}
 			if err := p.pc.RemoveTrack(s); err == nil {
 				changed = true
 			}
@@ -338,6 +346,9 @@ func (r *Room) syncPeer(p *Participant) (deferredRetry bool) {
 	}
 	for id, t := range desired { // 补齐新加入的
 		if _, ok := existing[id]; !ok {
+			if !stable {
+				return true
+			}
 			if _, err := p.pc.AddTrack(t); err == nil {
 				changed = true
 			}
@@ -345,10 +356,6 @@ func (r *Room) syncPeer(p *Participant) (deferredRetry bool) {
 	}
 	if !changed {
 		return false
-	}
-	// 上一轮协商还没落定,推迟——answer 到达时会再次触发 resync。
-	if p.pc.SignalingState() != pion.SignalingStateStable {
-		return true
 	}
 	if err := p.renegotiate(); err != nil {
 		slog.Debug("sfu: renegotiate failed", "room", r.name, "peer", p.id, "err", err)

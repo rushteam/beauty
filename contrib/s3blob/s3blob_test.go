@@ -154,6 +154,83 @@ func TestBucket(t *testing.T) {
 	}
 }
 
+func TestPresignedPutURL(t *testing.T) {
+	ctx := context.Background()
+	b := newBucket(t, fakeS3(t, "test"), "svc-a")
+	key := "docs/a b.txt"
+	size := int64(3)
+	u, headers, err := b.PresignedPutURL(ctx, key, time.Minute, &s3blob.PresignedPutOptions{
+		ContentType:   "text/plain",
+		ContentLength: &size,
+		ContentMD5:    "kAFQmDzST7DWlj99KOF/cg==", // "abc"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Path != "/test/svc-a/"+key || u.Query().Get("X-Amz-Signature") == "" {
+		t.Fatalf("presigned URL = %v", u)
+	}
+	if got := u.Query().Get("X-Amz-SignedHeaders"); got != "content-length;content-md5;content-type;host" {
+		t.Fatalf("signed headers = %q", got)
+	}
+	if len(headers) != 3 || headers.Get("Content-Type") != "text/plain" ||
+		headers.Get("Content-Length") != "3" || headers.Get("Content-MD5") != "kAFQmDzST7DWlj99KOF/cg==" {
+		t.Fatalf("upload headers = %v", headers)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), strings.NewReader("abc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header = headers.Clone()
+	req.Header.Del("Content-Length") // NewRequestWithContext 已根据 strings.Reader 设置 Request.ContentLength。
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("upload = %d %s", resp.StatusCode, body)
+	}
+	attrs, err := b.Stat(ctx, key)
+	if err != nil || attrs.Size != size || attrs.ContentType != "text/plain" {
+		t.Fatalf("stat = %+v, %v", attrs, err)
+	}
+}
+
+func TestPresignedPutURL_Options(t *testing.T) {
+	ctx := context.Background()
+	b := newBucket(t, "localhost:9000", "")
+	for _, opts := range []*s3blob.PresignedPutOptions{nil, {}} {
+		u, headers, err := b.PresignedPutURL(ctx, "a", time.Minute, opts)
+		if err != nil || len(headers) != 0 || u.Query().Get("X-Amz-SignedHeaders") != "host" {
+			t.Fatalf("presign without headers = %v, %v, %v", u, headers, err)
+		}
+	}
+	size := int64(0)
+	u, headers, err := b.PresignedPutURL(ctx, "a", time.Minute, &s3blob.PresignedPutOptions{ContentLength: &size})
+	if err != nil || headers.Get("Content-Length") != "0" || u.Query().Get("X-Amz-SignedHeaders") != "content-length;host" {
+		t.Fatalf("presign empty object = %v, %v, %v", u, headers, err)
+	}
+	if _, _, err := b.PresignedPutURL(ctx, "../a", time.Minute, nil); !errors.Is(err, blob.ErrInvalidKey) {
+		t.Fatalf("invalid key: %v", err)
+	}
+	if _, _, err := b.PresignedPutURL(ctx, "a", 0, nil); err == nil {
+		t.Fatal("invalid expiry accepted")
+	}
+	negativeSize := int64(-1)
+	for _, opts := range []s3blob.PresignedPutOptions{
+		{ContentLength: &negativeSize},
+		{ContentMD5: "YWJj"},
+		{ContentType: "text/plain\r\nX-Extra: injected"},
+	} {
+		if u, headers, err := b.PresignedPutURL(ctx, "a", time.Minute, &opts); err == nil || u != nil || headers != nil {
+			t.Fatalf("invalid options %+v: got %v, %v, %v", opts, u, headers, err)
+		}
+	}
+}
+
 func TestNew_Validation(t *testing.T) {
 	if _, err := s3blob.New(s3blob.Config{}); err == nil {
 		t.Fatal("缺少 endpoint/bucket 应报错")

@@ -11,12 +11,14 @@ package s3blob
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"iter"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -191,6 +193,75 @@ func (b *Bucket) PresignedGetURL(ctx context.Context, key string, expires time.D
 	}
 	u, err := b.client.PresignedGetObject(ctx, b.bucket, name, expires, nil)
 	return u, mapErr(err)
+}
+
+// PresignedPutOptions 指定需要绑定到上传签名的请求头。零值不绑定任何额外请求头。
+type PresignedPutOptions struct {
+	ContentType   string // 空字符串表示不绑定。
+	ContentLength *int64 // nil 表示不绑定，指向 0 则只允许空对象。
+	ContentMD5    string // 请求体 MD5 的标准 Base64 编码，空字符串表示不绑定。
+	IfAbsent      bool   // 签入 If-None-Match: *，需要服务端支持条件写入。
+}
+
+// PresignedPutURL 生成单对象 PUT 上传所需的限时 URL 和签名请求头。
+// 客户端须用原始对象字节作为请求体，并按返回值发送各请求头。Host 由 URL 决定。
+// 使用 Go net/http 时，通过 Request.ContentLength 设置 Content-Length。
+// 在有效期内可重复使用 URL。IfAbsent 关闭时允许覆盖同一个 key。
+func (b *Bucket) PresignedPutURL(ctx context.Context, key string, expires time.Duration, opts *PresignedPutOptions) (*url.URL, http.Header, error) {
+	name, err := b.object(key)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var o PresignedPutOptions
+	if opts != nil {
+		o = *opts
+	}
+	headers, err := uploadHeaders(o.ContentType, o.ContentLength, o.ContentMD5)
+	if err != nil {
+		return nil, nil, err
+	}
+	if o.IfAbsent {
+		headers.Set("If-None-Match", "*")
+	}
+	return b.presignUpload(ctx, name, expires, nil, headers)
+}
+
+func uploadHeaders(contentType string, size *int64, contentMD5 string) (http.Header, error) {
+	headers := make(http.Header)
+	if contentType != "" {
+		if strings.IndexFunc(contentType, func(r rune) bool {
+			return (r < ' ' && r != '\t') || r == '\x7f'
+		}) >= 0 {
+			return nil, errors.New("s3blob: invalid Content-Type header")
+		}
+		headers.Set("Content-Type", contentType)
+	}
+	if size != nil {
+		if *size < 0 {
+			return nil, errors.New("s3blob: Content-Length must be non-negative")
+		}
+		headers.Set("Content-Length", strconv.FormatInt(*size, 10))
+	}
+	if contentMD5 != "" {
+		digest, err := base64.StdEncoding.DecodeString(contentMD5)
+		if err != nil || len(digest) != 16 || base64.StdEncoding.EncodeToString(digest) != contentMD5 {
+			return nil, errors.New("s3blob: Content-MD5 must be a Base64-encoded MD5 digest")
+		}
+		headers.Set("Content-MD5", contentMD5)
+	}
+	return headers, nil
+}
+
+func (b *Bucket) presignUpload(ctx context.Context, name string, expires time.Duration, query url.Values, headers http.Header) (*url.URL, http.Header, error) {
+	if len(headers) == 0 {
+		headers = nil
+	}
+	u, err := b.client.PresignHeader(ctx, http.MethodPut, b.bucket, name, expires, query, headers)
+	if err != nil {
+		return nil, nil, mapErr(err)
+	}
+	return u, headers, nil
 }
 
 // Close 无需释放资源(底层 HTTP 连接由 Transport 管理)。

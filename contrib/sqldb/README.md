@@ -101,3 +101,27 @@ write := sqldb.WithResilience(db.Writer(), sqldb.PathResilience{
 不 import 数据库驱动(使用方空导入 mysql/pgx/sqlite);建模、迁移、查询 SQL(交给 sqlc)在使用方。
 `.sql` → Go 代码用 sqlc CLI 生成(`sqlc generate`),本模块只提供其运行时所需的读写分离 DBTX。
 端到端(真库 + 主从复制)请在具备环境验证;单测用两个内存 sqlite 库验证路由落点。
+
+## 可组合的持久化机制
+
+以下子包使用 `database/sql`，提供 SQLite 和 PostgreSQL 的 `Schema`，由调用方执行迁移并决定调度方式。可直接传入 `sqldb.DB.Primary()` 或自己的写库连接。多个实例使用同一数据库时，请保持系统时钟同步。
+
+### 上传会话
+
+`uploadsession.New(db, scope)` 管理一个对象命名空间。每次上传分配独占 key，用 `Create` 登记会话后再签发凭证。用 `Get` 读取会话及调用方数据来做访问检查。调用 `Confirm` 时，在 `verify` 回调里用对象存储的 `Stat` 等操作核验。`publish` 回调可在同一事务里提交数据库记录、写增量日志或登记任务。重复确认会返回已确认状态。
+
+`ExpiredIDs` 分页扫描到期会话，`Cleanup` 加锁后重新检查是否仍待回收。回收回调须幂等，确认和回收回调均应使用有界的上下文，因为回调期间持有写锁。终态记录保留用于确认重试和 key 去重。调用方归档这些记录时须继续确保 key 不会被新会话复用。
+
+凭证有效期应落在会话有效期内。对于直接写入最终 key 的单次 PUT，使用支持条件写入的存储和 `IfAbsent`。清理截止时间应给尚在传输的请求留出余量。需要处理晚到写入时，可为上传暂存区设生命周期规则，并将确认对象保存在独立的最终位置。
+
+### SQL 任务队列
+
+`sqlqueue.New(db, name)` 可通过 `Enqueue(ctx, tx, job)` 随调用方事务登记任务。worker 使用 `Claim` 获取租约，必要时用 `Renew` 续租。成功后调用 `Ack`，失败可用 `Retry` 设置下次认领时间。进程退出后，到期的任务可被重新认领。旧租约不能结算新租约下的任务。
+
+执行语义为至少一次，处理端须幂等。轮询间隔、租期、重试间隔、终止条件与并发数由调用方选择。SQLite 多连接使用时可由 DSN 配置 busy timeout，并按需重试锁竞争错误。
+
+### 增量日志
+
+`changefeed.Append` 与调用方的数据变更使用同一事务，有序记录更新和删除标记。客户端用 `Read` 传入上次成功处理的游标，应用完一页后保存 `Next`。`Prune` 按调用方指定的版本裁剪日志。遇到 `ErrCursorExpired` 时，服务端可在同一数据库快照事务内读取数据快照及 `Head`，供客户端从该版本继续同步。
+
+应用也可配合 [`pkg/api/offlinesync`](../../pkg/api/offlinesync) 接收客户端积压的写操作。

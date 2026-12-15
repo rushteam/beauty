@@ -1,6 +1,6 @@
 module github.com/rushteam/beauty/contrib/kitex
 
-go 1.26.0
+go 1.26.10
 
 require (
 	github.com/cloudwego/kitex v0.16.3

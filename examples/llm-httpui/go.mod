@@ -1,6 +1,6 @@
 module github.com/rushteam/beauty/examples/llm-httpui
 
-go 1.26.5
+go 1.26.10
 
 toolchain go1.26.11
 

@@ -1,6 +1,6 @@
 module github.com/rushteam/beauty/examples/higress-ai
 
-go 1.26.0
+go 1.26.10
 
 toolchain go1.26.11
 

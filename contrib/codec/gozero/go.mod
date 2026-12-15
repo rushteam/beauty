@@ -1,6 +1,6 @@
 module github.com/rushteam/beauty/contrib/codec/gozero
 
-go 1.26.0
+go 1.26.10
 
 require github.com/rushteam/beauty v0.8.6
 

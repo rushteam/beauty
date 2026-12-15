@@ -9,12 +9,16 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"time"
 
 	"github.com/nacos-group/nacos-sdk-go/v2/clients"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
 	"github.com/nacos-group/nacos-sdk-go/v2/common/constant"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 )
+
+// DefaultNamingRequestTimeout 是 Naming SDK 的默认请求超时。
+const DefaultNamingRequestTimeout = 5 * time.Second
 
 func NewNamingClient(c *Config) (naming_client.INamingClient, error) {
 	var serverConfigs []constant.ServerConfig
@@ -33,9 +37,13 @@ func NewNamingClient(c *Config) (naming_client.INamingClient, error) {
 			),
 		)
 	}
-	var clientOpts = []constant.ClientOption{
+	requestTimeout := c.RequestTimeout
+	if requestTimeout <= 0 {
+		requestTimeout = DefaultNamingRequestTimeout
+	}
+	clientOpts := []constant.ClientOption{
 		constant.WithNotLoadCacheAtStart(true),
-		constant.WithTimeoutMs(5000),
+		constant.WithTimeoutMs(uint64(max(1, requestTimeout.Milliseconds()))),
 		constant.WithUpdateCacheWhenEmpty(true),
 		// constant.WithLogDir("/tmp/nacos/log"),
 		// constant.WithCacheDir("/tmp/nacos/cache"),

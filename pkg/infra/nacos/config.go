@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 )
 
 type Config struct {
@@ -14,6 +15,8 @@ type Config struct {
 	Username  string  `mapstructure:"username"`
 	Password  string  `mapstructure:"password"`
 	AppName   string  `mapstructure:"app_name" schema:"app_name"`
+	// RequestTimeout 是 Naming SDK 请求超时，非正值使用默认 5 秒。
+	RequestTimeout time.Duration `mapstructure:"request_timeout" schema:"request_timeout"`
 }
 
 func (c *Config) String() string {

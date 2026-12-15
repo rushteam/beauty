@@ -12,26 +12,48 @@ var (
 	watchRetryMax  = 8 * time.Second
 )
 
+// WatchRetryPolicy 配置 WatchLoop 的指数退避。非正值使用默认值；
+// ResetAfter 默认使用 Max，Initial 超过 Max 时从 Max 开始。
+type WatchRetryPolicy struct {
+	Initial    time.Duration
+	Max        time.Duration
+	ResetAfter time.Duration
+}
+
 // WatchLoop 持续订阅 serviceName 的实例变化，阻塞直到 ctx 取消才返回。
 //
 // Discovery.Watch 的契约是阻塞到 ctx 取消，但后端断连、registry 被 Close、
-// 初始化失败等情况下会提前返回。WatchLoop 此时按指数退避（上限 watchRetryMax）
-// 重新订阅；单次 Watch 持续超过 watchRetryMax 视为曾正常工作，退避重置为初始值。
+// 初始化失败等情况下会提前返回。WatchLoop 此时按指数退避重新订阅。
+// 实现 WatchRetryPolicy() WatchRetryPolicy 的 Discovery 可以覆盖退避参数。
 //
 // 空推送保护：曾拿到过实例后再收到空列表时不下发，保留上次的地址。注册中心抖动、
 // 重订阅后的首次推送等场景常出现瞬时空列表，下发会让客户端关掉全部连接；
 // 真正缩容到 0 时旧地址只会连接失败，与无实例的结果相同。从未有过实例时空列表照常下发，便于快速失败。
 func WatchLoop(ctx context.Context, d Discovery, serviceName string, n Notify) {
 	n = protectEmpty(serviceName, n)
-	backoff := watchRetryBase
+	var retry WatchRetryPolicy
+	if provider, ok := d.(interface{ WatchRetryPolicy() WatchRetryPolicy }); ok {
+		retry = provider.WatchRetryPolicy()
+	}
+	if retry.Initial <= 0 {
+		retry.Initial = watchRetryBase
+	}
+	if retry.Max <= 0 {
+		retry.Max = watchRetryMax
+	}
+	if retry.ResetAfter <= 0 {
+		retry.ResetAfter = retry.Max
+	}
+	retry.Initial = min(retry.Initial, retry.Max)
+	backoff := retry.Initial
 	for ctx.Err() == nil {
 		started := time.Now()
 		err := d.Watch(ctx, serviceName, n)
 		if ctx.Err() != nil {
 			return
 		}
-		if time.Since(started) > watchRetryMax {
-			backoff = watchRetryBase
+		if time.Since(started) > retry.ResetAfter {
+			backoff = retry.Initial
 		}
 		slog.Warn("discovery watch exited unexpectedly, reconnecting",
 			slog.String("service", serviceName),
@@ -42,7 +64,7 @@ func WatchLoop(ctx context.Context, d Discovery, serviceName string, n Notify) {
 			return
 		case <-time.After(backoff):
 		}
-		backoff = min(backoff*2, watchRetryMax)
+		backoff += min(backoff, retry.Max-backoff)
 	}
 }
 

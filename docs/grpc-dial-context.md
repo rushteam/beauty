@@ -39,6 +39,25 @@ conn, err := grpcclient.DialContext(ctx, "beauty://v1alpha.Greeter?env=productio
 "nacos://127.0.0.1:8848/serviceName?namespace=production&group=DEFAULT_GROUP"
 ```
 
+#### Nacos 恢复与超时配置
+
+这些参数可通过 `nacos.Config` 或 Nacos URL 配置。URL 中的时长使用 `30s`、`200ms` 等格式，非正时长使用默认值。
+
+| Go 字段 | URL 参数 | 默认值 | 用途 |
+| --- | --- | --- | --- |
+| `RequestTimeout` | `request_timeout` | `5s` | 注册和发现使用的 Naming SDK 请求超时，最小 `1ms` |
+| `DiscoveryIdleTimeout` | `discovery_idle_timeout` | `90s` | 最后一个 `Find` 或 `Watch` 释放客户端后等待多久再关闭 |
+| `DiscoveryReconnectGrace` | `discovery_reconnect_grace` | `5s` | 反复出现断连错误后，允许更换客户端的最短时间 |
+| `DiscoveryErrorMaxGap` | `discovery_error_max_gap` | `30s` | 两次连接错误超过此间隔时，重新计算断连窗口 |
+| `DisableDiscoveryClientReplacement` | `disable_discovery_client_replacement` | `false` | 设为 `true` 后，连接恢复由 SDK 负责 |
+| `WatchRetryInitial` | `watch_retry_initial` | `200ms` | 首次重订阅等待时间，最多等到退避上限 |
+| `WatchRetryMax` | `watch_retry_max` | `8s` | 重订阅指数退避上限 |
+| `WatchRetryResetAfter` | `watch_retry_reset_after` | `WatchRetryMax` | 单次 Watch 运行超过该时长后，重置退避 |
+
+例如 `nacos://127.0.0.1:8848/serviceName?request_timeout=3s&discovery_idle_timeout=30s&watch_retry_max=4s`。
+
+有效的请求超时、空闲时间或客户端更换策略不同的配置使用各自的共享客户端。重订阅退避按 Watch 生效，可以共用客户端。
+
 ## 基础用法
 
 ### 最简单的使用方式

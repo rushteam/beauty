@@ -39,6 +39,23 @@ conn, err := grpcclient.DialContext(ctx, "beauty://v1alpha.Greeter?env=productio
 "nacos://127.0.0.1:8848/serviceName?namespace=production&group=DEFAULT_GROUP"
 ```
 
+#### Nacos recovery and timeouts
+
+Set these options on `nacos.Config` or in the Nacos URL. Use Go duration strings such as `30s` or `200ms` in URLs. Non-positive durations use the defaults.
+
+| Go field | URL parameter | Default | Purpose |
+| --- | --- | --- | --- |
+| `RequestTimeout` | `request_timeout` | `5s` | Naming SDK request timeout for registration and discovery, with a minimum of `1ms` |
+| `DiscoveryIdleTimeout` | `discovery_idle_timeout` | `90s` | Idle time before closing a client after its last `Find` or `Watch` releases it |
+| `DiscoveryReconnectGrace` | `discovery_reconnect_grace` | `5s` | Minimum time over which disconnect errors must recur before replacing a client |
+| `DiscoveryErrorMaxGap` | `discovery_error_max_gap` | `30s` | Gap between connection errors after which a new failure window starts |
+| `DisableDiscoveryClientReplacement` | `disable_discovery_client_replacement` | `false` | Set to `true` to leave connection recovery to the SDK |
+| `WatchRetryInitial` | `watch_retry_initial` | `200ms` | First resubscription delay, capped at the retry maximum |
+| `WatchRetryMax` | `watch_retry_max` | `8s` | Maximum exponential resubscription delay |
+| `WatchRetryResetAfter` | `watch_retry_reset_after` | `WatchRetryMax` | Time a watch must run before its retry delay resets |
+
+Configurations with different effective request timeouts, idle timeouts, or replacement policies use separate shared clients. Each watch applies its own retry policy and can still use a shared client.
+
 ## Basic Usage
 
 ### Simplest Usage

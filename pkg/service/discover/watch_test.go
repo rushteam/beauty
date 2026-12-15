@@ -5,8 +5,50 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+type timedDiscovery struct {
+	Discovery
+	started []time.Time
+}
+
+func (d *timedDiscovery) WatchRetryPolicy() WatchRetryPolicy {
+	return WatchRetryPolicy{Initial: time.Second, Max: 3 * time.Second, ResetAfter: 4 * time.Second}
+}
+
+func (d *timedDiscovery) Watch(ctx context.Context, _ string, _ Notify) error {
+	d.started = append(d.started, time.Now())
+	switch len(d.started) {
+	case 4:
+		time.Sleep(5 * time.Second)
+	case 5:
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return errors.New("disconnected")
+}
+
+func TestWatchLoop_CustomRetryPolicy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &timedDiscovery{}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go WatchLoop(ctx, d, "svc", func([]ServiceInfo) {})
+		time.Sleep(13 * time.Second)
+		synctest.Wait()
+		want := []time.Duration{0, time.Second, 3 * time.Second, 6 * time.Second, 12 * time.Second}
+		if len(d.started) != len(want) {
+			t.Fatalf("got %d watch calls, want %d", len(d.started), len(want))
+		}
+		for i, started := range d.started {
+			if got := started.Sub(d.started[0]); got != want[i] {
+				t.Fatalf("call %d started at %v, want %v", i, got, want[i])
+			}
+		}
+	})
+}
 
 // flakyDiscovery 前 failN 次 Watch 立即返回（模拟断连/被取消），之后阻塞到 ctx 取消。
 type flakyDiscovery struct {

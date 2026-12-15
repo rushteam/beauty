@@ -2,6 +2,7 @@ package nacos
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -9,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
 	"github.com/nacos-group/nacos-sdk-go/v2/model"
@@ -23,12 +26,18 @@ import (
 
 var _ discover.RegistryDiscovery = (*Registry)(nil)
 
+const (
+	discoveryReconnectGrace = 5 * time.Second
+	discoveryErrorMaxGap    = 30 * time.Second
+)
+
 var (
-	newNamingClient = nacos.NewNamingClient
+	newNamingClient               = nacos.NewNamingClient
+	errDiscoveryClientInvalidated = errors.New("nacos discovery client invalidated")
 
 	// discoveryClients 按连接配置共享 Find/Watch 使用的 naming client，
 	// 最后一个使用方释放并闲置超时后 CloseClient。
-	discoveryClients = clientpool.New(clientpool.DefaultIdleTimeout, func(c naming_client.INamingClient) {
+	discoveryClients = clientpool.New(clientpool.DefaultIdleTimeout, func(c *discoveryClient) {
 		c.CloseClient()
 	})
 )
@@ -47,14 +56,31 @@ type Registry struct {
 	codec discover.Codec
 }
 
+// WatchRetryPolicy 将 Nacos 注册发现配置中的退避参数应用到 discover.WatchLoop。
+func (r *Registry) WatchRetryPolicy() discover.WatchRetryPolicy {
+	return discover.WatchRetryPolicy{
+		Initial:    r.c.WatchRetryInitial,
+		Max:        r.c.WatchRetryMax,
+		ResetAfter: r.c.WatchRetryResetAfter,
+	}
+}
+
+func (r *Registry) requestTimeout() time.Duration {
+	if r.c.RequestTimeout <= 0 {
+		return nacos.DefaultNamingRequestTimeout
+	}
+	return time.Duration(max(1, r.c.RequestTimeout.Milliseconds())) * time.Millisecond
+}
+
 func (r *Registry) newClient() (naming_client.INamingClient, error) {
 	client, err := newNamingClient(&nacos.Config{
-		Addr:      r.c.Addr,
-		Namespace: r.c.Namespace,
-		Weight:    r.c.Weight,
-		Username:  r.c.Username,
-		Password:  r.c.Password,
-		AppName:   r.c.AppName,
+		Addr:           r.c.Addr,
+		Namespace:      r.c.Namespace,
+		Weight:         r.c.Weight,
+		Username:       r.c.Username,
+		Password:       r.c.Password,
+		AppName:        r.c.AppName,
+		RequestTimeout: r.requestTimeout(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("nacos naming client error: %w", err)
@@ -62,12 +88,68 @@ func (r *Registry) newClient() (naming_client.INamingClient, error) {
 	return client, nil
 }
 
-// acquireDiscoveryClient 借用共享的发现侧 naming client，用完必须调用 release。
-func (r *Registry) acquireDiscoveryClient() (naming_client.INamingClient, func(), error) {
+type discoveryClient struct {
+	naming_client.INamingClient
+	reconnectGrace            time.Duration
+	errorMaxGap               time.Duration
+	replacementDisabled       bool
+	failureMu                 sync.Mutex
+	firstFailure, lastFailure time.Time
+}
+
+// recordDiscoveryError 给 SDK 留出重连时间，仅在多次调用持续观察到连接异常时换 client。
+func recordDiscoveryError(lease *clientpool.Lease[*discoveryClient], err error) bool {
+	if !strings.Contains(strings.ToLower(err.Error()), "client not connected, current status:unhealthy") {
+		return false
+	}
+	client := lease.Client()
+	if client.replacementDisabled {
+		return true
+	}
+	client.failureMu.Lock()
+	now := time.Now()
+	if client.lastFailure.IsZero() || now.Sub(client.lastFailure) > client.errorMaxGap {
+		client.firstFailure = now
+	}
+	client.lastFailure = now
+	sustained := now.Sub(client.firstFailure) >= client.reconnectGrace
+	client.failureMu.Unlock()
+	if sustained && lease.Invalidate() {
+		logger.Warn("nacos discovery client invalidated after repeated connection errors", slog.Any("err", err))
+	}
+	return true
+}
+
+func (r *Registry) acquireDiscoveryClient() (*clientpool.Lease[*discoveryClient], error) {
+	idleTimeout := r.c.DiscoveryIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = clientpool.DefaultIdleTimeout
+	}
+	reconnectGrace := r.c.DiscoveryReconnectGrace
+	if reconnectGrace <= 0 {
+		reconnectGrace = discoveryReconnectGrace
+	}
+	errorMaxGap := r.c.DiscoveryErrorMaxGap
+	if errorMaxGap <= 0 {
+		errorMaxGap = discoveryErrorMaxGap
+	}
+	replacementDisabled := r.c.DisableDiscoveryClientReplacement
 	key := strings.Join([]string{
-		strings.Join(r.c.Addr, ","), r.c.Namespace, r.c.Username, r.c.Password, r.c.AppName,
+		strings.Join(r.c.Addr, ","), r.c.Namespace, r.c.Username, r.c.Password, r.c.AppName, idleTimeout.String(),
+		r.requestTimeout().String(), reconnectGrace.String(), errorMaxGap.String(), strconv.FormatBool(replacementDisabled),
 	}, "\x00")
-	return discoveryClients.Acquire(key, r.newClient)
+	return discoveryClients.AcquireLease(key, idleTimeout, func() (*discoveryClient, error) {
+		client, err := r.newClient()
+		if err != nil {
+			return nil, err
+		}
+		return &discoveryClient{
+			INamingClient:       client,
+			reconnectGrace:      reconnectGrace,
+			errorMaxGap:         errorMaxGap,
+			replacementDisabled: replacementDisabled,
+		}, nil
+	})
 }
 
 // Register 为每个实例使用独立的 naming client，返回的注销函数会在注销后关闭该 client。
@@ -95,7 +177,7 @@ func (r *Registry) Register(ctx context.Context, info discover.Service) (context
 		meta[discover.MetaProtocol] = discover.GatewayProtocol(info.Kind(), meta)
 	}
 
-	if _, err := registerClient.RegisterInstance(vo.RegisterInstanceParam{
+	ok, err := registerClient.RegisterInstance(vo.RegisterInstanceParam{
 		Ip:          host,
 		Port:        portUint,
 		Weight:      r.c.Weight,
@@ -106,8 +188,12 @@ func (r *Registry) Register(ctx context.Context, info discover.Service) (context
 		ClusterName: r.c.Cluster,
 		GroupName:   r.c.Group,
 		Ephemeral:   true,
-	}); err != nil {
+	})
+	if err != nil || !ok {
 		registerClient.CloseClient()
+		if err == nil {
+			return func() {}, fmt.Errorf("nacos RegisterInstance failed for service %s: SDK returned false", info.Name())
+		}
 		return func() {}, fmt.Errorf("nacos RegisterInstance failed for service %s: %w", info.Name(), err)
 	}
 	logger.Info("nacos RegisterInstance success",
@@ -146,36 +232,41 @@ func (r *Registry) Register(ctx context.Context, info discover.Service) (context
 }
 
 func (r *Registry) Find(ctx context.Context, serviceName string) ([]discover.ServiceInfo, error) {
-	findClient, release, err := r.acquireDiscoveryClient()
+	lease, err := r.acquireDiscoveryClient()
 	if err != nil {
 		return nil, err
 	}
-	defer release()
-	instances, err := findClient.SelectInstances(vo.SelectInstancesParam{
+	defer lease.Release()
+	instances, err := lease.Client().SelectInstances(vo.SelectInstancesParam{
 		ServiceName: serviceName,
 		Clusters:    []string{r.c.Cluster},
 		GroupName:   r.c.Group,
 		HealthyOnly: true,
 	})
 	if err != nil {
+		recordDiscoveryError(lease, err)
 		return nil, fmt.Errorf("nacos SelectInstances failed for service %s: %w", serviceName, err)
 	}
 	return r.filterInstances(instances), nil
 }
 
 func (r *Registry) Watch(ctx context.Context, serviceName string, update discover.Notify) error {
-	registryClient, release, err := r.acquireDiscoveryClient()
+	lease, err := r.acquireDiscoveryClient()
 	if err != nil {
 		return err
 	}
-	defer release()
-	// 拉取初始列表；失败只记日志，不阻止 Watch 继续
+	defer lease.Release()
+	registryClient := lease.Client()
+	// 连接异常交给 WatchLoop 退避，其他初始查询错误仍可继续订阅。
 	if services, err := registryClient.SelectInstances(vo.SelectInstancesParam{
 		ServiceName: serviceName,
 		Clusters:    []string{r.c.Cluster},
 		GroupName:   r.c.Group,
 		HealthyOnly: true,
 	}); err != nil {
+		if recordDiscoveryError(lease, err) {
+			return err
+		}
 		logger.Warn("nacos SelectInstances failed", slog.String("service", serviceName), slog.Any("err", err))
 	} else if len(services) > 0 {
 		update(r.filterInstances(services))
@@ -183,7 +274,15 @@ func (r *Registry) Watch(ctx context.Context, serviceName string, update discove
 
 	// 订阅回调，用于 Unsubscribe 时匹配
 	subscribeCallback := func(services []model.Instance, err error) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-lease.Invalidated():
+			return
+		default:
+		}
 		if err != nil {
+			recordDiscoveryError(lease, err)
 			logger.Warn("nacos service update error", slog.Any("err", err))
 			return
 		}
@@ -198,9 +297,7 @@ func (r *Registry) Watch(ctx context.Context, serviceName string, update discove
 	// Nacos 是事件/回调模型：Subscribe 注册回调后立即返回。
 	// 但上层 resolver 把 Watch 当成长阻塞调用（见 pkg/client/grpcclient/resolver.go
 	// Resolver.Start），只在 ctx 取消或后端断连时才应返回；若 Watch 订阅完立即返回
-	// nil，resolver 会误判为“异常断连”并不断重订阅，每次都多挂一个 Nacos 回调和一个
-	// goroutine，直到连接关闭才释放。因此这里订阅成功后必须阻塞到 ctx 取消再
-	// Unsubscribe，返回 ctx.Err() 让 resolver 识别为正常退出。
+	// nil，resolver 会误判为“异常断连”并不断重订阅。订阅后等待 ctx 取消或 client 失效。
 	// Subscribe/Unsubscribe 使用同一个 param（同一回调闭包），保证取消订阅精确匹配。
 	param := &vo.SubscribeParam{
 		ServiceName:       serviceName,
@@ -208,10 +305,28 @@ func (r *Registry) Watch(ctx context.Context, serviceName string, update discove
 		GroupName:         r.c.Group,
 		SubscribeCallback: subscribeCallback,
 	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-lease.Invalidated():
+		return errDiscoveryClientInvalidated
+	default:
+	}
 	if err := registryClient.Subscribe(param); err != nil {
+		recordDiscoveryError(lease, err)
+		// SDK 在发请求之前先添加回调，订阅失败也需要清理仍在池中的 client。
+		select {
+		case <-lease.Invalidated():
+		default:
+			_ = registryClient.Unsubscribe(param)
+		}
 		return err
 	}
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-lease.Invalidated():
+		return errDiscoveryClientInvalidated
+	}
 	if err := registryClient.Unsubscribe(param); err != nil {
 		logger.Warn("nacos Unsubscribe failed", slog.String("service", serviceName), slog.Any("err", err))
 	}

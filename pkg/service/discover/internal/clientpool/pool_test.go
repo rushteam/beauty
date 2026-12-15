@@ -139,6 +139,43 @@ func TestPool_CreateErrorNotCached(t *testing.T) {
 	r()
 }
 
+func TestPool_InvalidateNotifiesBorrowersAndKeepsReplacement(t *testing.T) {
+	h := newHarness(time.Hour)
+	create := func() (*fakeClient, error) { return &fakeClient{}, nil }
+	first, err := h.pool.AcquireLease("k", time.Hour, create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := h.pool.AcquireLease("k", time.Hour, create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Client() != second.Client() || !first.Invalidate() {
+		t.Fatal("the leases should share one client that can be invalidated")
+	}
+	select {
+	case <-second.Invalidated():
+	default:
+		t.Fatal("invalidation must notify the other borrower")
+	}
+	first.Release()
+	if first.Client().closed.Load() {
+		t.Fatal("client closed before its final release")
+	}
+	replacement, err := h.pool.AcquireLease("k", time.Hour, create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Release()
+	if replacement.Client() == first.Client() || second.Invalidate() || h.pool.Len() != 1 {
+		t.Fatal("late invalidation must leave the replacement in the pool")
+	}
+	second.Release()
+	if !first.Client().closed.Load() || h.closedN.Load() != 1 {
+		t.Fatal("the old client should be closed exactly once after final release")
+	}
+}
+
 func TestPool_Concurrent(t *testing.T) {
 	h := newHarness(5 * time.Millisecond)
 	var wg sync.WaitGroup

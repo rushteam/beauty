@@ -141,7 +141,7 @@ func (sd *ServiceDiscovery) RegisterAllServices(ctx context.Context) (wait func(
 			wg.Add(1)
 			go func(r discover.Registry, name string) {
 				defer wg.Done()
-				stop, err := r.Register(ctx, serviceWrapper)
+				stop, err := discover.RegisterService(ctx, r, serviceWrapper)
 				if err != nil {
 					logger.Error("proto service register error",
 						"service", name,

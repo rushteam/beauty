@@ -21,12 +21,16 @@ type builder struct{}
 func (b *builder) Scheme() string { return "consul" }
 
 func (b *builder) Build(target resolver.Target, cc resolver.ClientConn, _ resolver.BuildOptions) (resolver.Resolver, error) {
+	watchOpts, err := grpcclient.ParseResolverWatchOptions(&target.URL)
+	if err != nil {
+		return nil, err
+	}
 	reg, err := consuldisc.NewFromURL(target.URL)
 	if err != nil {
 		return nil, fmt.Errorf("consul resolver: %w", err)
 	}
 	wrapped := grpcclient.WrapWithFilter(cc, target.URL.Query())
-	r := grpcclient.NewResolver(wrapped, target.Endpoint(), reg)
+	r := grpcclient.NewResolverWithOptions(wrapped, target.Endpoint(), reg, watchOpts)
 	go r.Start()
 	return r, nil
 }

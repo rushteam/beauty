@@ -22,6 +22,10 @@ type builder struct{ scheme string }
 func (b *builder) Scheme() string { return b.scheme }
 
 func (b *builder) Build(target resolver.Target, cc resolver.ClientConn, _ resolver.BuildOptions) (resolver.Resolver, error) {
+	watchOpts, err := grpcclient.ParseResolverWatchOptions(&target.URL)
+	if err != nil {
+		return nil, err
+	}
 	config, err := k8sdisc.NewFromURL(target.URL)
 	if err != nil {
 		return nil, fmt.Errorf("k8s resolver: %w", err)
@@ -37,7 +41,7 @@ func (b *builder) Build(target resolver.Target, cc resolver.ClientConn, _ resolv
 		serviceName = target.URL.Host
 	}
 	wrapped := grpcclient.WrapWithFilter(cc, target.URL.Query())
-	r := grpcclient.NewResolver(wrapped, serviceName, reg)
+	r := grpcclient.NewResolverWithOptions(wrapped, serviceName, reg, watchOpts)
 	go r.Start()
 	return r, nil
 }

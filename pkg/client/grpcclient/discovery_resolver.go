@@ -1,7 +1,10 @@
 package grpcclient
 
 import (
+	"fmt"
 	"log/slog"
+	"net/url"
+	"strconv"
 
 	"github.com/rushteam/beauty/pkg/service/discover"
 	"google.golang.org/grpc/resolver"
@@ -9,6 +12,7 @@ import (
 )
 
 const discoveryScheme = "beauty-discovery"
+const ignoreEmptyUpdatesParam = "ignore_empty_updates"
 
 // discoveryBuilder 是 per-connection 的 resolver.Builder，
 // 把 caller 提供的 registry 接入 gRPC 原生 resolver 机制。
@@ -17,6 +21,7 @@ type discoveryBuilder struct {
 	registry    discover.Discovery
 	serviceName string
 	labelFilter *ServiceLabelFilter
+	watchOpts   discover.WatchOptions
 }
 
 var _ resolver.Builder = (*discoveryBuilder)(nil)
@@ -28,9 +33,24 @@ func (b *discoveryBuilder) Build(_ resolver.Target, cc resolver.ClientConn, _ re
 	if b.labelFilter != nil {
 		wrapper = &filteringClientConn{cc: cc, filter: b.labelFilter}
 	}
-	r := NewResolver(wrapper, b.serviceName, b.registry)
+	r := NewResolverWithOptions(wrapper, b.serviceName, b.registry, b.watchOpts)
 	go r.Start()
 	return r, nil
+}
+
+// ParseResolverWatchOptions 读取并从 URL 移除 resolver 专用参数，供注册中心 URL 解析复用。
+func ParseResolverWatchOptions(u *url.URL) (discover.WatchOptions, error) {
+	query := u.Query()
+	if !query.Has(ignoreEmptyUpdatesParam) {
+		return discover.WatchOptions{}, nil
+	}
+	enabled, err := strconv.ParseBool(query.Get(ignoreEmptyUpdatesParam))
+	if err != nil {
+		return discover.WatchOptions{}, fmt.Errorf("invalid %s: %w", ignoreEmptyUpdatesParam, err)
+	}
+	query.Del(ignoreEmptyUpdatesParam)
+	u.RawQuery = query.Encode()
+	return discover.WatchOptions{IgnoreEmptyUpdates: enabled}, nil
 }
 
 // WrapWithFilter 根据 URL 查询参数构建标签过滤器并包装 resolver.ClientConn。

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	httpclient "github.com/rushteam/beauty/pkg/client/http"
@@ -15,10 +16,49 @@ import (
 type reconnectDiscovery struct {
 	calls            atomic.Int32
 	initial, updated []discover.ServiceInfo
+	findErr          error
 }
 
 func (d *reconnectDiscovery) Find(context.Context, string) ([]discover.ServiceInfo, error) {
-	return d.initial, nil
+	return d.initial, d.findErr
+}
+
+func TestStart_RecoversFromFailedInitialFind(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &reconnectDiscovery{findErr: errors.New("registry unavailable"), updated: []discover.ServiceInfo{{Addr: "10.0.0.1:80"}}}
+		cli := httpclient.NewServiceDiscoveryHTTPClient(d, "svc")
+		if err := cli.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Stop()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := cli.GetServiceInfo(); len(got) != 1 || got[0].Addr != "10.0.0.1:80" {
+			t.Fatalf("got %v after registry recovery", got)
+		}
+	})
+}
+
+func TestWatch_EmptyUpdateAfterInitialFind(t *testing.T) {
+	for _, ignore := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			d := &reconnectDiscovery{initial: []discover.ServiceInfo{{Addr: "10.0.0.1:80"}}}
+			var opts []httpclient.HTTPDiscoveryOption
+			if ignore {
+				opts = append(opts, httpclient.WithHTTPIgnoreEmptyUpdates(true))
+			}
+			cli := httpclient.NewServiceDiscoveryHTTPClient(d, "svc", opts...)
+			if err := cli.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			defer cli.Stop()
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if got := len(cli.GetServiceInfo()); (got != 0) != ignore {
+				t.Fatalf("ignore empty updates=%v, got %d instances", ignore, got)
+			}
+		})
+	}
 }
 
 func (d *reconnectDiscovery) Watch(ctx context.Context, _ string, n discover.Notify) error {

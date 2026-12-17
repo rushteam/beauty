@@ -18,6 +18,7 @@ import (
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 
 	"github.com/rushteam/beauty/pkg/infra/nacos"
+	"github.com/rushteam/beauty/pkg/resilience/backoff"
 	"github.com/rushteam/beauty/pkg/service/discover"
 	"github.com/rushteam/beauty/pkg/service/discover/internal/clientpool"
 	"github.com/rushteam/beauty/pkg/service/logger"
@@ -25,6 +26,7 @@ import (
 )
 
 var _ discover.RegistryDiscovery = (*Registry)(nil)
+var _ discover.BackgroundRegistry = (*Registry)(nil)
 
 const (
 	discoveryReconnectGrace = 5 * time.Second
@@ -154,14 +156,72 @@ func (r *Registry) acquireDiscoveryClient() (*clientpool.Lease[*discoveryClient]
 
 // Register 为每个实例使用独立的 naming client，返回的注销函数会在注销后关闭该 client。
 func (r *Registry) Register(ctx context.Context, info discover.Service) (context.CancelFunc, error) {
+	if err := ctx.Err(); err != nil {
+		return func() {}, err
+	}
+	param, err := r.registrationParam(info)
+	if err != nil {
+		return func() {}, err
+	}
+	return r.registerInstance(info, param)
+}
+
+// RegisterInBackground 持续退避重试，直到注册成功或 ctx 取消。
+// 注销时先等正在执行的 SDK 调用结束，避免停服后有迟到的注册成功。
+func (r *Registry) RegisterInBackground(ctx context.Context, info discover.Service) (context.CancelFunc, error) {
+	param, err := r.registrationParam(info)
+	if err != nil {
+		return func() {}, err
+	}
+	initial, limit := r.c.RegisterRetryInitial, r.c.RegisterRetryMax
+	if initial <= 0 {
+		initial = time.Second
+	}
+	if limit <= 0 {
+		limit = 30 * time.Second
+	}
+	retry := backoff.New(backoff.WithBase(initial), backoff.WithMax(limit), backoff.WithJitter(backoff.JitterEqual))
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var deregister context.CancelFunc
+	go func() {
+		defer close(done)
+		for attempt := 0; ctx.Err() == nil; attempt++ {
+			stop, err := r.registerInstance(info, param)
+			if err == nil {
+				deregister = stop
+				return
+			}
+			delay := retry.Duration(attempt)
+			logger.Warn("nacos registration failed, retrying",
+				slog.String("service", param.ServiceName), slog.Any("err", err), slog.Duration("backoff", delay))
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}()
+	return sync.OnceFunc(func() {
+		cancel()
+		<-done
+		if deregister != nil {
+			deregister()
+		}
+	}), nil
+}
+
+func (r *Registry) registrationParam(info discover.Service) (vo.RegisterInstanceParam, error) {
+	name := info.Name()
+	if name == "" {
+		return vo.RegisterInstanceParam{}, errors.New("nacos register: service name is empty")
+	}
 	host, port := addr.ParseHostAndPort(info.Addr())
 	portUint, err := strconv.ParseUint(port, 10, 64)
 	if err != nil {
-		return func() {}, fmt.Errorf("nacos register: invalid port %q for service %s: %w", port, info.Name(), err)
-	}
-	registerClient, err := r.newClient()
-	if err != nil {
-		return func() {}, err
+		return vo.RegisterInstanceParam{}, fmt.Errorf("nacos register: invalid port %q for service %s: %w", port, name, err)
 	}
 
 	// 构建注册元数据：copy 一份避免修改调用方原始 map，并自动注入网关兼容字段。
@@ -177,18 +237,26 @@ func (r *Registry) Register(ctx context.Context, info discover.Service) (context
 		meta[discover.MetaProtocol] = discover.GatewayProtocol(info.Kind(), meta)
 	}
 
-	ok, err := registerClient.RegisterInstance(vo.RegisterInstanceParam{
+	return vo.RegisterInstanceParam{
 		Ip:          host,
 		Port:        portUint,
 		Weight:      r.c.Weight,
 		Enable:      true,
 		Healthy:     true,
 		Metadata:    meta,
-		ServiceName: info.Name(),
+		ServiceName: name,
 		ClusterName: r.c.Cluster,
 		GroupName:   r.c.Group,
 		Ephemeral:   true,
-	})
+	}, nil
+}
+
+func (r *Registry) registerInstance(info discover.Service, param vo.RegisterInstanceParam) (context.CancelFunc, error) {
+	registerClient, err := r.newClient()
+	if err != nil {
+		return func() {}, err
+	}
+	ok, err := registerClient.RegisterInstance(param)
 	if err != nil || !ok {
 		registerClient.CloseClient()
 		if err == nil {
@@ -200,17 +268,17 @@ func (r *Registry) Register(ctx context.Context, info discover.Service) (context
 		slog.String("svc.id", info.ID()),
 		slog.String("svc.name", info.Name()),
 		slog.String("svc.addr", info.Addr()),
-		slog.Any("svc.meta", meta),
+		slog.Any("svc.meta", param.Metadata),
 	)
 	return func() {
 		defer registerClient.CloseClient()
 		_, err := registerClient.DeregisterInstance(vo.DeregisterInstanceParam{
-			Ip:          host,
-			Port:        portUint,
-			ServiceName: info.Name(),
-			Cluster:     r.c.Cluster,
-			GroupName:   r.c.Group,
-			Ephemeral:   true,
+			Ip:          param.Ip,
+			Port:        param.Port,
+			ServiceName: param.ServiceName,
+			Cluster:     param.ClusterName,
+			GroupName:   param.GroupName,
+			Ephemeral:   param.Ephemeral,
 		})
 		if err != nil {
 			logger.Error("nacos DeregisterInstance failed",
@@ -231,18 +299,27 @@ func (r *Registry) Register(ctx context.Context, info discover.Service) (context
 	}, nil
 }
 
+func (r *Registry) selectInstances(client naming_client.INamingClient, serviceName string) ([]model.Instance, error) {
+	instances, err := client.SelectInstances(vo.SelectInstancesParam{
+		ServiceName: serviceName,
+		Clusters:    []string{r.c.Cluster},
+		GroupName:   r.c.Group,
+		HealthyOnly: true,
+	})
+	// SDK 将合法的空实例列表作为错误返回。
+	if err != nil && err.Error() == "instance list is empty!" {
+		return nil, nil
+	}
+	return instances, err
+}
+
 func (r *Registry) Find(ctx context.Context, serviceName string) ([]discover.ServiceInfo, error) {
 	lease, err := r.acquireDiscoveryClient()
 	if err != nil {
 		return nil, err
 	}
 	defer lease.Release()
-	instances, err := lease.Client().SelectInstances(vo.SelectInstancesParam{
-		ServiceName: serviceName,
-		Clusters:    []string{r.c.Cluster},
-		GroupName:   r.c.Group,
-		HealthyOnly: true,
-	})
+	instances, err := r.selectInstances(lease.Client(), serviceName)
 	if err != nil {
 		recordDiscoveryError(lease, err)
 		return nil, fmt.Errorf("nacos SelectInstances failed for service %s: %w", serviceName, err)
@@ -258,18 +335,13 @@ func (r *Registry) Watch(ctx context.Context, serviceName string, update discove
 	defer lease.Release()
 	registryClient := lease.Client()
 	// 连接异常交给 WatchLoop 退避，其他初始查询错误仍可继续订阅。
-	if services, err := registryClient.SelectInstances(vo.SelectInstancesParam{
-		ServiceName: serviceName,
-		Clusters:    []string{r.c.Cluster},
-		GroupName:   r.c.Group,
-		HealthyOnly: true,
-	}); err != nil {
+	if services, err := r.selectInstances(registryClient, serviceName); err == nil {
+		update(r.filterInstances(services))
+	} else {
 		if recordDiscoveryError(lease, err) {
 			return err
 		}
 		logger.Warn("nacos SelectInstances failed", slog.String("service", serviceName), slog.Any("err", err))
-	} else if len(services) > 0 {
-		update(r.filterInstances(services))
 	}
 
 	// 订阅回调，用于 Unsubscribe 时匹配

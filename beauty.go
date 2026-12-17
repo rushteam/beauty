@@ -199,7 +199,7 @@ func (s *App) startService(ctx context.Context, wg *sync.WaitGroup, srv Service,
 		if v, ok := srv.(discover.Service); ok {
 			stops := make([]func(), 0, len(s.registry))
 			for _, r := range s.registry {
-				stop, err := r.Register(ctx, v)
+				stop, err := discover.RegisterService(ctx, r, v)
 				if err != nil {
 					logger.Error("service registry.Register error", "error", err)
 					for _, st := range stops {

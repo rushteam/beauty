@@ -23,12 +23,13 @@ type dialConfig struct {
 	// 直连模式
 	direct bool
 
-	registry     discover.Discovery
-	labelFilter  *ServiceLabelFilter
-	grpcOpts     []grpc.DialOption
-	timeout      time.Duration
-	callTimeout  time.Duration
-	loadBalancer string
+	registry           discover.Discovery
+	labelFilter        *ServiceLabelFilter
+	grpcOpts           []grpc.DialOption
+	timeout            time.Duration
+	callTimeout        time.Duration
+	loadBalancer       string
+	ignoreEmptyUpdates *bool
 
 	// 地域过滤
 	regions      []string
@@ -38,6 +39,11 @@ type dialConfig struct {
 
 	// 版本过滤
 	versions []string
+}
+
+// WithIgnoreEmptyUpdates 在已有地址时过滤 resolver 的空推送，优先于目标 URL 参数。
+func WithIgnoreEmptyUpdates(enabled bool) DialOption {
+	return func(c *dialConfig) { c.ignoreEmptyUpdates = &enabled }
 }
 
 // WithDirect 直连模式，target 直接作为 addr 传给 gRPC，不走服务发现。
@@ -269,11 +275,16 @@ func dialWithDiscovery(_ context.Context, target string, cfg *dialConfig) (*grpc
 	}
 
 	filter := buildLabelFilter(cfg, params)
+	ignoreEmpty := params[ignoreEmptyUpdatesParam] == "true"
+	if cfg.ignoreEmptyUpdates != nil {
+		ignoreEmpty = *cfg.ignoreEmptyUpdates
+	}
 
 	b := &discoveryBuilder{
 		registry:    registry,
 		serviceName: serviceName,
 		labelFilter: filter,
+		watchOpts:   discover.WatchOptions{IgnoreEmptyUpdates: ignoreEmpty},
 	}
 
 	grpcTarget := fmt.Sprintf("%s:///%s", discoveryScheme, serviceName)
@@ -337,6 +348,13 @@ func parseTarget(target string) (serviceName string, registry discover.Discovery
 		if len(v) > 0 {
 			params[k] = v[0]
 		}
+	}
+	watchOpts, err := ParseResolverWatchOptions(u)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if watchOpts.IgnoreEmptyUpdates {
+		params[ignoreEmptyUpdatesParam] = "true"
 	}
 
 	registry, err = createRegistryFromScheme(u.Scheme, u)

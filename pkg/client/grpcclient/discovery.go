@@ -65,6 +65,7 @@ type ServiceDiscoveryClient struct {
 	unaryInterceptors  []grpc.UnaryClientInterceptor
 	streamInterceptors []grpc.StreamClientInterceptor
 	labelFilter        *ServiceLabelFilter
+	ignoreEmptyUpdates bool
 
 	// 健康检查
 	healthCheck   bool
@@ -83,11 +84,12 @@ type ServiceDiscoveryClient struct {
 	router  governancerouter.ServiceRouter
 
 	// 后台 goroutine 生命周期
-	startOnce sync.Once
-	stopOnce  sync.Once
-	stopFn    context.CancelFunc
-	stopping  chan struct{} // Stop 时关闭，用于提前结束排空等待
-	bgWg      sync.WaitGroup
+	lifecycleMu sync.Mutex
+	lazyStart   sync.Once
+	stopOnce    sync.Once
+	stopFn      context.CancelFunc
+	stopping    chan struct{} // Stop 时关闭，用于提前结束排空等待
+	bgWg        sync.WaitGroup
 }
 
 // serviceNode 适配 discover.ServiceInfo 到 loadbalance.Node 接口。
@@ -118,6 +120,11 @@ func toServiceNodes(services []discover.ServiceInfo) []serviceNode {
 
 // ServiceDiscoveryOption 服务发现客户端选项
 type ServiceDiscoveryOption func(*ServiceDiscoveryClient)
+
+// WithDiscoveryIgnoreEmptyUpdates 在已有实例时过滤 Watch 的空推送，默认关闭。
+func WithDiscoveryIgnoreEmptyUpdates(enabled bool) ServiceDiscoveryOption {
+	return func(c *ServiceDiscoveryClient) { c.ignoreEmptyUpdates = enabled }
+}
 
 // NewServiceDiscoveryClient 创建基于服务发现的客户端
 func NewServiceDiscoveryClient(discovery discover.Discovery, serviceName string, opts ...ServiceDiscoveryOption) *ServiceDiscoveryClient {
@@ -280,72 +287,104 @@ func WithDiscoveryRetryPolicy(p RetryPolicy) ServiceDiscoveryOption {
 	}
 }
 
-// Start 启动客户端：拉取初始服务列表，启动 watch 和健康检查。
+// Start 拉取初始列表并启动 Watch 和健康检查。初次拉取失败时由 Watch 恢复。
 // 调用 Stop() 或取消传入的 ctx 均可停止后台 goroutine。
 // Start 是幂等的，多次调用只有第一次生效。
-func (c *ServiceDiscoveryClient) Start(ctx context.Context) (err error) {
-	c.startOnce.Do(func() {
-		err = c.start(ctx)
-	})
-	return
-}
-
-func (c *ServiceDiscoveryClient) start(ctx context.Context) error {
-	if err := c.refreshServices(ctx); err != nil {
-		return fmt.Errorf("failed to refresh services: %w", err)
+func (c *ServiceDiscoveryClient) Start(ctx context.Context) error {
+	c.lifecycleMu.Lock()
+	select {
+	case <-c.stopping:
+		c.lifecycleMu.Unlock()
+		return errors.New("service discovery client stopped")
+	default:
+	}
+	if c.stopFn != nil {
+		c.lifecycleMu.Unlock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		c.lifecycleMu.Unlock()
+		return err
 	}
 	bgCtx, cancel := context.WithCancel(ctx)
 	c.stopFn = cancel
-
 	c.bgWg.Add(1)
+	c.lifecycleMu.Unlock()
+
+	findCtx, cancelFind := context.WithTimeout(bgCtx, discover.InitialFindTimeout)
+	err := c.refreshServices(findCtx, false)
+	cancelFind()
+	if err != nil && bgCtx.Err() == nil {
+		slog.Warn("initial service discovery failed, waiting for watch", "service", c.serviceName, "error", err)
+	}
 	go func() {
 		defer c.bgWg.Done()
-		c.WatchServices(bgCtx) //nolint:errcheck
+		if c.healthCheck {
+			c.bgWg.Add(1)
+			go func() {
+				defer c.bgWg.Done()
+				c.healthCheckLoop(bgCtx)
+			}()
+		}
+		_ = c.WatchServices(bgCtx)
 	}()
-
-	if c.healthCheck {
-		c.bgWg.Add(1)
-		go func() {
-			defer c.bgWg.Done()
-			c.healthCheckLoop(bgCtx)
-		}()
-	}
-	return nil
+	return bgCtx.Err()
 }
 
-// autoStart 在 GetClient 首次调用时，若 Start 从未调用，用 background context 自动启动。
+// autoStart 在 GetClient 首次调用时，若 Start 从未调用，使用请求 ctx 拉取实例。
 // 仅做一次 refresh，不启动 watch/healthCheck，并打印警告提示用户显式调用 Start。
-func (c *ServiceDiscoveryClient) autoStart() {
-	c.startOnce.Do(func() {
+func (c *ServiceDiscoveryClient) autoStart(ctx context.Context) {
+	c.lazyStart.Do(func() {
+		if !c.canRefreshOnRequest() {
+			return
+		}
 		slog.Warn("ServiceDiscoveryClient.Start() was not called; "+
 			"service list will not update dynamically. Call Start(ctx) explicitly.",
 			"service", c.serviceName)
-		_ = c.refreshServices(context.Background())
+		_ = c.refreshServices(ctx, true)
 	})
+}
+
+func (c *ServiceDiscoveryClient) canRefreshOnRequest() bool {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	return c.isUnwatched()
+}
+
+// isUnwatched 要求调用方持有 lifecycleMu。
+func (c *ServiceDiscoveryClient) isUnwatched() bool {
+	select {
+	case <-c.stopping:
+		return false
+	default:
+		return c.stopFn == nil
+	}
 }
 
 // Stop 停止后台 goroutine 并等待它们退出
 func (c *ServiceDiscoveryClient) Stop() {
 	c.stopOnce.Do(func() {
+		c.lifecycleMu.Lock()
 		if c.stopFn != nil {
 			c.stopFn()
 		}
 		close(c.stopping)
+		c.lifecycleMu.Unlock()
 		c.bgWg.Wait()
 	})
 }
 
 // GetClient 获取一个连接，按负载均衡策略选择实例
 func (c *ServiceDiscoveryClient) GetClient(ctx context.Context) (*grpc.ClientConn, error) {
-	c.autoStart()
+	c.autoStart(ctx)
 
 	c.mu.RLock()
 	services := c.services
 	c.mu.RUnlock()
 
 	// 服务列表为空时尝试实时拉取
-	if len(services) == 0 {
-		if err := c.refreshServices(ctx); err != nil {
+	if len(services) == 0 && c.canRefreshOnRequest() {
+		if err := c.refreshServices(ctx, true); err != nil {
 			return nil, fmt.Errorf("no instances found for service %s", c.serviceName)
 		}
 		c.mu.RLock()
@@ -423,12 +462,12 @@ func bannednodesInjected(ctx context.Context) bool {
 // getClientAndService 选实例并建/取连接,返回 service(含地址)+ conn。
 // 供 Call 内部使用,以便失败时拿到节点地址做 Ban/Report。
 func (c *ServiceDiscoveryClient) getClientAndService(ctx context.Context) (*discover.ServiceInfo, *grpc.ClientConn, error) {
-	c.autoStart()
+	c.autoStart(ctx)
 	c.mu.RLock()
 	services := c.services
 	c.mu.RUnlock()
-	if len(services) == 0 {
-		if err := c.refreshServices(ctx); err != nil {
+	if len(services) == 0 && c.canRefreshOnRequest() {
+		if err := c.refreshServices(ctx, true); err != nil {
 			return nil, nil, fmt.Errorf("no instances found for service %s", c.serviceName)
 		}
 		c.mu.RLock()
@@ -654,10 +693,20 @@ func (c *ServiceDiscoveryClient) getOrCreateConn(service *discover.ServiceInfo) 
 }
 
 // refreshServices 从服务发现拉取并缓存服务列表
-func (c *ServiceDiscoveryClient) refreshServices(ctx context.Context) error {
+func (c *ServiceDiscoveryClient) refreshServices(ctx context.Context, onlyUnwatched bool) error {
 	services, err := c.discovery.Find(ctx, c.serviceName)
 	if err != nil {
 		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if onlyUnwatched {
+		c.lifecycleMu.Lock()
+		defer c.lifecycleMu.Unlock()
+		if !c.isUnwatched() {
+			return nil
+		}
 	}
 	filtered := c.filterServices(services)
 	c.mu.Lock()
@@ -696,7 +745,7 @@ func (c *ServiceDiscoveryClient) WatchServices(ctx context.Context) error {
 		}
 	}()
 
-	discover.WatchLoop(ctx, c.discovery, c.serviceName, func(services []discover.ServiceInfo) {
+	discover.WatchLoopWithOptions(ctx, c.discovery, c.serviceName, func(services []discover.ServiceInfo) {
 		select {
 		case notifyCh <- services:
 		default:
@@ -704,9 +753,12 @@ func (c *ServiceDiscoveryClient) WatchServices(ctx context.Context) error {
 			case <-notifyCh:
 			default:
 			}
-			notifyCh <- services
+			select {
+			case notifyCh <- services:
+			case <-ctx.Done():
+			}
 		}
-	})
+	}, discover.WatchOptions{IgnoreEmptyUpdates: c.ignoreEmptyUpdates, HasInitialInstances: len(c.GetServiceInfo()) > 0})
 	return ctx.Err()
 }
 

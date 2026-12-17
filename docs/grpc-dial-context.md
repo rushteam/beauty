@@ -53,10 +53,24 @@ conn, err := grpcclient.DialContext(ctx, "beauty://v1alpha.Greeter?env=productio
 | `WatchRetryInitial` | `watch_retry_initial` | `200ms` | 首次重订阅等待时间，最多等到退避上限 |
 | `WatchRetryMax` | `watch_retry_max` | `8s` | 重订阅指数退避上限 |
 | `WatchRetryResetAfter` | `watch_retry_reset_after` | `WatchRetryMax` | 单次 Watch 运行超过该时长后，重置退避 |
+| `RegisterRetryInitial` | `register_retry_initial` | `1s` | 首次注册重试的名义退避时间 |
+| `RegisterRetryMax` | `register_retry_max` | `30s` | 注册重试的指数退避上限 |
 
 例如 `nacos://127.0.0.1:8848/serviceName?request_timeout=3s&discovery_idle_timeout=30s&watch_retry_max=4s`。
 
 有效的请求超时、空闲时间或客户端更换策略不同的配置使用各自的共享客户端。重订阅退避按 Watch 生效，可以共用客户端。
+
+使用 `beauty.WithRegistry` 或 gRPC 自动服务发现时，Nacos 首次注册失败后服务继续运行，直到注册成功或应用关停。通过 Nacos 发现服务的调用方要等到注册成功后才能看到该实例。后台注册使用带抖动的指数退避，每次失败后换一个独立的注册客户端。直接调用 `Registry.Register` 会返回这次注册的结果。
+
+## 冷启动和空实例列表
+
+显式调用 HTTP 或 gRPC 发现客户端的 `Start(ctx)` 时，首次拉取失败会记录日志，后台 Watch 会继续等待注册中心恢复或新实例上线。`Start` 成功表示 Watch 已启动，地址可用时间取决于注册中心。等待期间请求会返回无可用实例。
+
+Watch 默认应用空列表，清空候选实例。下一次非空推送会恢复选址。如果业务希望在注册中心抖动时保留最近一次非空列表，可显式过滤空推送。
+
+- gRPC 拨号使用 `grpcclient.WithIgnoreEmptyUpdates(true)`，或在目标 URL 添加 `ignore_empty_updates=true`。
+- gRPC `ServiceDiscoveryClient` 使用 `grpcclient.WithDiscoveryIgnoreEmptyUpdates(true)`。
+- HTTP 发现客户端使用 `resty.WithHTTPIgnoreEmptyUpdates(true)`。
 
 ## 基础用法
 

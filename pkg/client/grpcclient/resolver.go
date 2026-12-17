@@ -17,9 +17,15 @@ type Resolver struct {
 	cancel      context.CancelFunc
 	serviceName string
 	discovery   discover.Discovery
+	watchOpts   discover.WatchOptions
 }
 
 func NewResolver(cc resolver.ClientConn, serviceName string, discovery discover.Discovery) *Resolver {
+	return NewResolverWithOptions(cc, serviceName, discovery, discover.WatchOptions{})
+}
+
+// NewResolverWithOptions 创建可配置空实例更新策略的 Resolver。
+func NewResolverWithOptions(cc resolver.ClientConn, serviceName string, discovery discover.Discovery, opts discover.WatchOptions) *Resolver {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Resolver{
 		cc:          cc,
@@ -27,6 +33,7 @@ func NewResolver(cc resolver.ClientConn, serviceName string, discovery discover.
 		cancel:      cancel,
 		serviceName: serviceName,
 		discovery:   discovery,
+		watchOpts:   opts,
 	}
 }
 
@@ -45,7 +52,7 @@ func (r *Resolver) Start() {
 			slog.Error("discovery updateState failed", slog.Any("err", err))
 		}
 	}
-	discover.WatchLoop(r.ctx, r.discovery, r.serviceName, updateState)
+	discover.WatchLoopWithOptions(r.ctx, r.discovery, r.serviceName, updateState, r.watchOpts)
 }
 
 // metadataAttrKey 是 BalancerAttributes 中存储服务发现 metadata 的 key 类型。

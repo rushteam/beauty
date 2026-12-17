@@ -154,7 +154,7 @@ func TestWatchLoop_EmptyPushProtection(t *testing.T) {
 	gotCh := make(chan []ServiceInfo, 16)
 	go func() {
 		defer close(done)
-		WatchLoop(ctx, d, "svc", func(s []ServiceInfo) { gotCh <- s })
+		WatchLoopWithOptions(ctx, d, "svc", func(s []ServiceInfo) { gotCh <- s }, WatchOptions{IgnoreEmptyUpdates: true})
 	}()
 	for len(got) < 3 {
 		select {

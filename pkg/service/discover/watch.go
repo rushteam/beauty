@@ -20,17 +20,28 @@ type WatchRetryPolicy struct {
 	ResetAfter time.Duration
 }
 
+// WatchOptions 控制实例快照的交付。零值会下发所有快照。
+type WatchOptions struct {
+	IgnoreEmptyUpdates  bool // 已有实例时过滤空快照，保留最近一次非空列表
+	HasInitialInstances bool // 调用方已从首次 Find 等路径缓存了实例
+}
+
 // WatchLoop 持续订阅 serviceName 的实例变化，阻塞直到 ctx 取消才返回。
 //
 // Discovery.Watch 的契约是阻塞到 ctx 取消，但后端断连、registry 被 Close、
 // 初始化失败等情况下会提前返回。WatchLoop 此时按指数退避重新订阅。
 // 实现 WatchRetryPolicy() WatchRetryPolicy 的 Discovery 可以覆盖退避参数。
 //
-// 空推送保护：曾拿到过实例后再收到空列表时不下发，保留上次的地址。注册中心抖动、
-// 重订阅后的首次推送等场景常出现瞬时空列表，下发会让客户端关掉全部连接；
-// 真正缩容到 0 时旧地址只会连接失败，与无实例的结果相同。从未有过实例时空列表照常下发，便于快速失败。
+// 所有快照均会下发，空快照会让实例列表收敛到零。
 func WatchLoop(ctx context.Context, d Discovery, serviceName string, n Notify) {
-	n = protectEmpty(serviceName, n)
+	WatchLoopWithOptions(ctx, d, serviceName, n, WatchOptions{})
+}
+
+// WatchLoopWithOptions 按指定的空快照策略持续订阅。
+func WatchLoopWithOptions(ctx context.Context, d Discovery, serviceName string, n Notify, opts WatchOptions) {
+	if opts.IgnoreEmptyUpdates {
+		n = protectEmpty(serviceName, n, opts.HasInitialInstances)
+	}
 	var retry WatchRetryPolicy
 	if provider, ok := d.(interface{ WatchRetryPolicy() WatchRetryPolicy }); ok {
 		retry = provider.WatchRetryPolicy()
@@ -68,8 +79,9 @@ func WatchLoop(ctx context.Context, d Discovery, serviceName string, n Notify) {
 	}
 }
 
-func protectEmpty(serviceName string, n Notify) Notify {
+func protectEmpty(serviceName string, n Notify, hasInitialInstances bool) Notify {
 	var hadInstances atomic.Bool
+	hadInstances.Store(hasInitialInstances)
 	return func(services []ServiceInfo) {
 		if len(services) == 0 && hadInstances.Load() {
 			slog.Warn("discovery pushed empty instance list, keeping last known instances",

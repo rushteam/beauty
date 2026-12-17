@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rushteam/beauty/pkg/service/discover"
@@ -14,10 +15,64 @@ import (
 type reconnectDiscovery struct {
 	calls            atomic.Int32
 	initial, updated []discover.ServiceInfo
+	findErr          error
+	findCalls        atomic.Int32
 }
 
 func (d *reconnectDiscovery) Find(context.Context, string) ([]discover.ServiceInfo, error) {
-	return d.initial, nil
+	d.findCalls.Add(1)
+	return d.initial, d.findErr
+}
+
+func TestDiscoveryStart_RecoversFromFailedInitialFind(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &reconnectDiscovery{findErr: errors.New("registry unavailable"), updated: []discover.ServiceInfo{{Addr: "10.0.0.1:80"}}}
+		c := NewServiceDiscoveryClient(d, "svc", WithDiscoveryHealthCheck(false, 0))
+		if err := c.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer c.Stop()
+		for range 3 {
+			if _, err := c.GetClient(t.Context()); err == nil {
+				t.Fatal("expected no instances before the Watch recovered")
+			}
+		}
+		if got := d.findCalls.Load(); got != 1 {
+			t.Fatalf("request path triggered %d Find calls, want one startup query", got)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := c.GetServiceInfo(); len(got) != 1 || got[0].Addr != "10.0.0.1:80" {
+			t.Fatalf("got %v after registry recovery", got)
+		}
+	})
+}
+
+func TestDiscoveryWatch_EmptyUpdateAfterInitialFind(t *testing.T) {
+	for _, ignore := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			d := &reconnectDiscovery{initial: []discover.ServiceInfo{{Addr: "10.0.0.1:80"}}}
+			opts := []ServiceDiscoveryOption{WithDiscoveryHealthCheck(false, 0)}
+			if ignore {
+				opts = append(opts, WithDiscoveryIgnoreEmptyUpdates(true))
+			}
+			c := NewServiceDiscoveryClient(d, "svc", opts...)
+			if err := c.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			defer c.Stop()
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if got := len(c.GetServiceInfo()); (got != 0) != ignore {
+				t.Fatalf("ignore empty updates=%v, got %d instances", ignore, got)
+			}
+			if !ignore {
+				if _, err := c.GetClient(t.Context()); err == nil || d.findCalls.Load() != 1 {
+					t.Fatal("an explicit empty snapshot must not trigger a request-path Find")
+				}
+			}
+		})
+	}
 }
 
 func (d *reconnectDiscovery) Watch(ctx context.Context, _ string, n discover.Notify) error {

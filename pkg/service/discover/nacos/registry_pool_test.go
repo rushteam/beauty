@@ -24,13 +24,44 @@ type fakeNaming struct {
 	closed            atomic.Int32
 	disconnected      atomic.Bool
 	subscribeRejected atomic.Bool
+	empty             atomic.Bool
 }
 
 func (f *fakeNaming) SelectInstances(vo.SelectInstancesParam) ([]model.Instance, error) {
 	if f.disconnected.Load() {
 		return nil, errors.New("client not connected, current status:UNHEALTHY")
 	}
+	if f.empty.Load() {
+		return nil, errors.New("instance list is empty!")
+	}
 	return nil, nil
+}
+
+func TestEmptyInstanceListIsValidSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		created := useFakeNaming(t)
+		reg := NewRegistry(&Config{})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		if _, err := reg.Find(ctx, "svc"); err != nil {
+			t.Fatal(err)
+		}
+		created()[0].empty.Store(true)
+		if got, err := reg.Find(ctx, "svc"); len(got) != 0 || err != nil {
+			t.Fatalf("Find returned %v, %v for an empty service", got, err)
+		}
+		updates := make(chan []discover.ServiceInfo, 1)
+		go func() { _ = reg.Watch(ctx, "svc", func(services []discover.ServiceInfo) { updates <- services }) }()
+		synctest.Wait()
+		select {
+		case got := <-updates:
+			if len(got) != 0 {
+				t.Fatalf("Watch published %v for an empty service", got)
+			}
+		default:
+			t.Fatal("Watch did not publish the empty initial snapshot")
+		}
+	})
 }
 func (f *fakeNaming) Subscribe(*vo.SubscribeParam) error {
 	f.subs.Add(1)

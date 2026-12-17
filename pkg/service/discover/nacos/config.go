@@ -39,6 +39,11 @@ type Config struct {
 	WatchRetryMax        time.Duration `mapstructure:"watch_retry_max" schema:"watch_retry_max"`
 	WatchRetryResetAfter time.Duration `mapstructure:"watch_retry_reset_after" schema:"watch_retry_reset_after"`
 
+	// RegisterRetryInitial 和 RegisterRetryMax 配置后台注册退避，默认 1s 和 30s。
+	// 退避带抖动，实际等待时间为退避值的一半到全量。
+	RegisterRetryInitial time.Duration `mapstructure:"register_retry_initial" schema:"register_retry_initial"`
+	RegisterRetryMax     time.Duration `mapstructure:"register_retry_max" schema:"register_retry_max"`
+
 	// Codec 自定义过滤策略，用于兼容其他框架的服务实例。
 	// 为 nil 时使用 beauty 原生格式（仅接受 kind="grpc"）。
 	Codec discover.Codec `mapstructure:"-" schema:"-"`

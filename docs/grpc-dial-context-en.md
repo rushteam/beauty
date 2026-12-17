@@ -53,8 +53,22 @@ Set these options on `nacos.Config` or in the Nacos URL. Use Go duration strings
 | `WatchRetryInitial` | `watch_retry_initial` | `200ms` | First resubscription delay, capped at the retry maximum |
 | `WatchRetryMax` | `watch_retry_max` | `8s` | Maximum exponential resubscription delay |
 | `WatchRetryResetAfter` | `watch_retry_reset_after` | `WatchRetryMax` | Time a watch must run before its retry delay resets |
+| `RegisterRetryInitial` | `register_retry_initial` | `1s` | Nominal delay before the first registration retry |
+| `RegisterRetryMax` | `register_retry_max` | `30s` | Maximum exponential registration retry delay |
 
 Configurations with different effective request timeouts, idle timeouts, or replacement policies use separate shared clients. Each watch applies its own retry policy and can still use a shared client.
+
+With `beauty.WithRegistry` or automatic gRPC service discovery, the service keeps running while initial Nacos registration retries in the background. Nacos consumers can discover the instance once registration succeeds. Each failed attempt releases its client, and retries use exponential backoff with jitter until registration succeeds or the application shuts down. Direct calls to `Registry.Register` return the result of that attempt.
+
+## Cold starts and empty instance lists
+
+When an HTTP or gRPC discovery client's initial lookup fails, `Start(ctx)` logs the error and starts a background watch. A successful `Start` means the watch has been started. Requests can return a no-instances error until discovery receives addresses.
+
+Watches apply empty snapshots by default, clearing the candidates. The next non-empty update restores routing. To keep the last non-empty list through transient empty updates, explicitly enable filtering.
+
+- With gRPC dialing, pass `grpcclient.WithIgnoreEmptyUpdates(true)` or set `ignore_empty_updates=true` in the target URL.
+- With gRPC `ServiceDiscoveryClient`, pass `grpcclient.WithDiscoveryIgnoreEmptyUpdates(true)`.
+- With the HTTP discovery client, pass `resty.WithHTTPIgnoreEmptyUpdates(true)`.
 
 ## Basic Usage
 

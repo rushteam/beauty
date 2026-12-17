@@ -251,6 +251,9 @@ func (s *Server) Start(ctx context.Context) error {
 	<-ctx.Done()
 	logger.Info("grpc server stopping...")
 	s.healthServer.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
+	if waitRegistrations != nil {
+		waitRegistrations()
+	}
 	stopped := make(chan struct{})
 	go func() {
 		s.Server.GracefulStop()
@@ -265,9 +268,6 @@ func (s *Server) Start(ctx context.Context) error {
 		<-stopped
 	}
 	logger.Info("grpc server stopped")
-	if waitRegistrations != nil {
-		waitRegistrations()
-	}
 	return nil
 }
 

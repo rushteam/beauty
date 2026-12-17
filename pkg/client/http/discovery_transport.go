@@ -44,24 +44,27 @@ type discoveryTransport struct {
 	wrr *loadbalance.WeightedRoundRobin[httpServiceNode]
 
 	// 后台 goroutine 生命周期
-	startOnce sync.Once
-	stopOnce  sync.Once
-	stopFn    context.CancelFunc
-	bgWg      sync.WaitGroup
+	lifecycleMu sync.Mutex
+	lazyStart   sync.Once
+	stopOnce    sync.Once
+	stopFn      context.CancelFunc
+	stopped     bool
+	bgWg        sync.WaitGroup
 }
 
 // discoveryConfig 是 transport 与 client 包装层共享的配置。
 // HTTPDiscoveryOption 作用于此结构,使同一组 Option 既可配 transport 也可配 client。
 type discoveryConfig struct {
-	discovery       discover.Discovery
-	serviceName     string
-	strategy        HTTPBalanceStrategy
-	filter          *selector.LabelFilter
-	maxRetries      int
-	retryDelay      time.Duration
-	retryOnDiffNode bool
-	timeout         time.Duration // http.Client 超时(仅 client 层生效)
-	base            http.RoundTripper
+	discovery          discover.Discovery
+	serviceName        string
+	strategy           HTTPBalanceStrategy
+	filter             *selector.LabelFilter
+	maxRetries         int
+	retryDelay         time.Duration
+	retryOnDiffNode    bool
+	timeout            time.Duration // http.Client 超时(仅 client 层生效)
+	base               http.RoundTripper
+	ignoreEmptyUpdates bool
 	// 服务治理:节点级熔断 + 路由过滤。默认 NoopBreaker/NoopRouter,零开销。
 	breaker governancecb.CircuitBreaker
 	router  governancerouter.ServiceRouter
@@ -97,7 +100,7 @@ func NewDiscoveryTransport(discovery discover.Discovery, serviceName string, opt
 // RoundTrip 实现 http.RoundTripper。改写 URL.Host 后转发给 base。
 func (t *discoveryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
-	t.autoStart()
+	t.autoStart(ctx)
 
 	// 注入 bannednodes(若调用方未注入),供重试链内 Ban 失败节点用
 	if !bannednodes.IsInjected(ctx) {
@@ -366,10 +369,20 @@ func (t *discoveryTransport) snapshot() []discover.ServiceInfo {
 }
 
 // refreshServices 从服务发现拉取并缓存服务列表。
-func (t *discoveryTransport) refreshServices(ctx context.Context) error {
+func (t *discoveryTransport) refreshServices(ctx context.Context, onlyUnwatched bool) error {
 	services, err := t.discovery.Find(ctx, t.serviceName)
 	if err != nil {
 		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if onlyUnwatched {
+		t.lifecycleMu.Lock()
+		defer t.lifecycleMu.Unlock()
+		if t.stopFn != nil || t.stopped {
+			return nil
+		}
 	}
 	filtered := t.filterServices(services)
 	t.mu.Lock()
@@ -415,7 +428,7 @@ func (t *discoveryTransport) WatchServices(ctx context.Context) error {
 			}
 		}
 	}()
-	discover.WatchLoop(ctx, t.discovery, t.serviceName, func(services []discover.ServiceInfo) {
+	discover.WatchLoopWithOptions(ctx, t.discovery, t.serviceName, func(services []discover.ServiceInfo) {
 		select {
 		case notifyCh <- services:
 		default:
@@ -423,9 +436,12 @@ func (t *discoveryTransport) WatchServices(ctx context.Context) error {
 			case <-notifyCh:
 			default:
 			}
-			notifyCh <- services
+			select {
+			case notifyCh <- services:
+			case <-ctx.Done():
+			}
 		}
-	})
+	}, discover.WatchOptions{IgnoreEmptyUpdates: t.ignoreEmptyUpdates, HasInitialInstances: len(t.snapshot()) > 0})
 	return ctx.Err()
 }
 
@@ -439,44 +455,64 @@ func (t *discoveryTransport) applyServiceUpdate(services []discover.ServiceInfo)
 		"service", t.serviceName, "instances", len(filtered))
 }
 
-// Start 启动 watch goroutine。幂等。
-func (t *discoveryTransport) Start(ctx context.Context) (err error) {
-	t.startOnce.Do(func() {
-		err = t.start(ctx)
-	})
-	return
-}
-
-func (t *discoveryTransport) start(ctx context.Context) error {
-	if err := t.refreshServices(ctx); err != nil {
-		return fmt.Errorf("failed to refresh services: %w", err)
+// Start 拉取初始列表并启动 Watch。初次拉取失败时由 Watch 恢复。
+func (t *discoveryTransport) Start(ctx context.Context) error {
+	t.lifecycleMu.Lock()
+	if t.stopped {
+		t.lifecycleMu.Unlock()
+		return errors.New("discovery transport stopped")
+	}
+	if t.stopFn != nil {
+		t.lifecycleMu.Unlock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		t.lifecycleMu.Unlock()
+		return err
 	}
 	bgCtx, cancel := context.WithCancel(ctx)
 	t.stopFn = cancel
 	t.bgWg.Add(1)
+	t.lifecycleMu.Unlock()
+
+	findCtx, cancelFind := context.WithTimeout(bgCtx, discover.InitialFindTimeout)
+	err := t.refreshServices(findCtx, false)
+	cancelFind()
+	if err != nil && bgCtx.Err() == nil {
+		slog.Warn("initial service discovery failed, waiting for watch", "service", t.serviceName, "error", err)
+	}
 	go func() {
 		defer t.bgWg.Done()
-		t.WatchServices(bgCtx) //nolint:errcheck
+		_ = t.WatchServices(bgCtx)
 	}()
-	return nil
+	return bgCtx.Err()
 }
 
 // autoStart 在首次请求时若 Start 未调用,自动 refresh 一次并打印警告。
-func (t *discoveryTransport) autoStart() {
-	t.startOnce.Do(func() {
+func (t *discoveryTransport) autoStart(ctx context.Context) {
+	t.lazyStart.Do(func() {
+		t.lifecycleMu.Lock()
+		started := t.stopFn != nil || t.stopped
+		t.lifecycleMu.Unlock()
+		if started {
+			return
+		}
 		slog.Warn("discoveryTransport.Start() was not called; "+
 			"service list will not update dynamically. Call Start(ctx) explicitly.",
 			"service", t.serviceName)
-		_ = t.refreshServices(context.Background())
+		_ = t.refreshServices(ctx, true)
 	})
 }
 
 // Stop 停止后台 goroutine 并等待退出。幂等。
 func (t *discoveryTransport) Stop() {
 	t.stopOnce.Do(func() {
+		t.lifecycleMu.Lock()
+		t.stopped = true
 		if t.stopFn != nil {
 			t.stopFn()
 		}
+		t.lifecycleMu.Unlock()
 		t.bgWg.Wait()
 	})
 }

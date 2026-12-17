@@ -70,6 +70,11 @@ func toHTTPServiceNode(s discover.ServiceInfo) httpServiceNode {
 // WithHTTPTimeout 是例外——它配置 http.Client 超时,只在 client 层生效。
 type HTTPDiscoveryOption func(*discoveryConfig)
 
+// WithHTTPIgnoreEmptyUpdates 在已有实例时过滤 Watch 的空推送，默认关闭。
+func WithHTTPIgnoreEmptyUpdates(enabled bool) HTTPDiscoveryOption {
+	return func(c *discoveryConfig) { c.ignoreEmptyUpdates = enabled }
+}
+
 // WithHTTPStrategy 设置负载均衡策略(默认 HTTPRoundRobin)。
 func WithHTTPStrategy(s HTTPBalanceStrategy) HTTPDiscoveryOption {
 	return func(c *discoveryConfig) { c.strategy = s }

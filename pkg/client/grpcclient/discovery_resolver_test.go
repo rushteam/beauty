@@ -2,6 +2,7 @@ package grpcclient
 
 import (
 	"context"
+	"net/url"
 	"sync"
 	"testing"
 	"time"
@@ -10,6 +11,41 @@ import (
 	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/serviceconfig"
 )
+
+func TestResolverWatchOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name, query string
+		ignore      bool
+		want        int
+	}{
+		{name: "default updates", want: 0},
+		{name: "ignore empty push", query: "&ignore_empty_updates=true", ignore: true, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := url.Parse("nacos://127.0.0.1:8848/svc?group=DEFAULT_GROUP" + tc.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts, err := ParseResolverWatchOptions(u)
+			if err != nil || opts.IgnoreEmptyUpdates != tc.ignore || u.RawQuery != "group=DEFAULT_GROUP" {
+				t.Fatalf("options=%+v, query=%q, err=%v", opts, u.RawQuery, err)
+			}
+			d := &fakeDiscovery{services: []discover.ServiceInfo{{Addr: "127.0.0.1:8080"}}}
+			cc := newFakeCC()
+			r := NewResolverWithOptions(cc, "svc", d, opts)
+			defer r.Close()
+			go r.Start()
+			cc.waitUpdate(t, time.Second)
+			if got := len(cc.lastState().Addresses); got != 1 {
+				t.Fatalf("initial addresses=%d, want one", got)
+			}
+			d.update(nil)
+			if got := len(cc.lastState().Addresses); got != tc.want {
+				t.Fatalf("addresses after empty update=%d, want %d", got, tc.want)
+			}
+		})
+	}
+}
 
 // fakeDiscovery 模拟服务发现后端，支持动态更新地址。
 type fakeDiscovery struct {

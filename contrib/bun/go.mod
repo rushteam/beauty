@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.26.11
 
 require (
-	github.com/rushteam/beauty/contrib/sqldb v0.0.0
+	github.com/rushteam/beauty/contrib/sqldb v1.23.0
 	github.com/uptrace/bun v1.2.18
 	github.com/uptrace/bun/dialect/mysqldialect v1.2.18
 	github.com/uptrace/bun/dialect/pgdialect v1.2.18
@@ -40,7 +40,4 @@ require (
 	modernc.org/memory v1.11.0 // indirect
 )
 
-replace (
-	github.com/rushteam/beauty => ../../
-	github.com/rushteam/beauty/contrib/sqldb => ../sqldb
-)
+replace github.com/rushteam/beauty => ../../

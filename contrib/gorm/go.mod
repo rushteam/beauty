@@ -7,7 +7,7 @@ toolchain go1.26.11
 require (
 	github.com/glebarez/sqlite v1.11.0
 	github.com/go-sql-driver/mysql v1.8.1
-	github.com/rushteam/beauty/contrib/sqldb v0.0.0
+	github.com/rushteam/beauty/contrib/sqldb v1.23.0
 	github.com/uptrace/opentelemetry-go-extra/otelgorm v0.3.2
 	gorm.io/driver/mysql v1.6.0
 	gorm.io/gorm v1.31.2
@@ -42,7 +42,4 @@ require (
 	modernc.org/sqlite v1.54.0 // indirect
 )
 
-replace (
-	github.com/rushteam/beauty => ../../
-	github.com/rushteam/beauty/contrib/sqldb => ../sqldb
-)
+replace github.com/rushteam/beauty => ../../

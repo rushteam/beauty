@@ -71,7 +71,7 @@ OTel 指标经 Collector 的 Prometheus exporter 转换后：`.` 变 `_`，追�
 |---|---|---|
 | `http.server.request.duration` (s) | `http_server_request_duration_seconds_*` | webserver(otelhttp) |
 | `rpc.server.duration` (ms) | `rpc_server_duration_milliseconds_*` | grpcserver(otelgrpc) |
-| `go.goroutine.count` | `go_goroutine_count` | `telemetry.WithMetric` 默认开启的 runtime 指标 |
+| `go.goroutine.count` | `go_goroutine_count` | `telemetry.NewMetricComponent` 默认开启的 runtime 指标 |
 | `go.memory.used` (By) | `go_memory_used_bytes` | 同上 |
 | `beauty.circuitbreaker.state` | `beauty_circuitbreaker_state` | 本示例的 ObservableGauge |
 | `demo.orders` | `demo_orders_total` | 本示例的 Counter |
@@ -81,18 +81,30 @@ OTel 指标经 Collector 的 Prometheus exporter 转换后：`.` 变 `_`，追�
 看板只依赖 `job` 标签(= `service.name`)与上表的标准指标，任何用 `webserver` / `grpcserver`
 的 beauty 服务按下面接入即可直接复用：
 
+在应用入口导入 `github.com/rushteam/beauty/pkg/service/telemetry/beautyotel`，以及 OTel 的 `otlptracegrpc`、`otlpmetricgrpc` 和 `sdk/metric`（别名 `sdkmetric`）。下面的代码可以放在启动函数中，两个 exporter 会读取标准 `OTEL_EXPORTER_OTLP_*` 环境变量。
+
 ```go
+traceExporter, err := otlptracegrpc.New(ctx)
+if err != nil {
+    return err
+}
+metricExporter, err := otlpmetricgrpc.New(ctx)
+if err != nil {
+    _ = traceExporter.Shutdown(ctx)
+    return err
+}
 app := beauty.New(
-    beauty.WithTrace(
+    beautyotel.WithTrace(
         telemetry.WithTraceServiceName("order-api"),
-        telemetry.WithTraceOTLPGRPCExporter(), // 读取标准 OTEL_EXPORTER_OTLP_* 环境变量
+        telemetry.WithTraceExporter(traceExporter),
     ),
-    beauty.WithMetric(
+    beautyotel.WithMetric(
         telemetry.WithMetricServiceName("order-api"),
-        telemetry.WithMetricOTLPGRPCReader(),
+        telemetry.WithMetricReader(sdkmetric.NewPeriodicReader(metricExporter)),
     ),
     beauty.WithWebServer(":8080", mux),
 )
+return app.Start(ctx)
 ```
 
 ```bash

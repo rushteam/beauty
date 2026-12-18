@@ -7,6 +7,16 @@
 框架已发布语义化版本（当前 v1.8.0），`Unreleased` 记录尚未发版的变更；`tools` 单独维护语义化版本
 （见 [tools/README.md](tools/README.md) 的更新日志）。
 
+## [Unreleased]
+
+### Added
+
+- **遥测接入**：应用可显式导入 `pkg/service/telemetry/beautyotel`，用 `beautyotel.WithTrace` 和 `beautyotel.WithMetric` 将遥测组件接入 Beauty 生命周期。
+
+### Changed
+
+- **遥测 API**：用 `beauty.WithComponent(telemetry.NewTraceComponent(...))` 和 `beauty.WithComponent(telemetry.NewMetricComponent(...))` 替换 `beauty.WithTrace` 和 `beauty.WithMetric`。在应用入口创建 OTLP 或 stdout exporter，通过 `telemetry.WithTraceExporter` 注入 trace exporter，或先用 `sdkmetric.NewPeriodicReader` 包装指标 exporter 再交给 `telemetry.WithMetricReader`。运行时指标仍由 `NewMetricComponent` 默认开启。`telemetry.NewTracer` 和 `telemetry.NewMetric` 保留为兼容入口。
+
 ## [1.8.0] - 2026-11-18
 
 ### Added

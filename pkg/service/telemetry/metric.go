@@ -3,25 +3,21 @@ package telemetry
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/runtime"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
-	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
-	"go.opentelemetry.io/otel/exporters/stdout/stdoutmetric"
-
-	"github.com/rushteam/beauty/pkg/service/core"
-
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/exemplar"
+
+	"github.com/rushteam/beauty/pkg/service/core"
 )
 
 var meter metric.Meter
 
 type MetricOption func(c *metricComponent)
 
+// WithMetricReader 注入调用方创建的指标 reader，由 MeterProvider 管理其生命周期。
 func WithMetricReader(reader sdkmetric.Reader) MetricOption {
 	return func(o *metricComponent) {
 		o.options = append(o.options, sdkmetric.WithReader(reader))
@@ -80,52 +76,6 @@ func WithMetricExemplarFilter(filter exemplar.Filter) MetricOption {
 	}
 }
 
-// WithMetricOTLPGRPCReader 通过 OTLP/gRPC（默认端口 4317）周期性上报指标到 Collector。
-// 指标为推送模型，exporter 包在 PeriodicReader 内（默认 60s 间隔）。
-// 不传 opts 时自动读取标准 OTEL_EXPORTER_OTLP_* 环境变量；也可显式配置：
-//
-//	WithMetricOTLPGRPCReader(
-//		otlpmetricgrpc.WithEndpoint("otel-collector:4317"),
-//		otlpmetricgrpc.WithInsecure(),
-//	)
-//
-// 需要自定义上报间隔时，改用 WithMetricReader(sdkmetric.NewPeriodicReader(exporter, ...))。
-func WithMetricOTLPGRPCReader(opts ...otlpmetricgrpc.Option) MetricOption {
-	exporter, err := otlpmetricgrpc.New(context.Background(), opts...)
-	if err != nil {
-		panic(fmt.Sprintf("telemetry: failed to create OTLP/gRPC metric exporter: %v", err))
-	}
-	return WithMetricReader(sdkmetric.NewPeriodicReader(exporter))
-}
-
-// WithMetricOTLPHTTPReader 通过 OTLP/HTTP（默认端口 4318）周期性上报指标。
-// 不传 opts 时自动读取标准 OTEL_EXPORTER_OTLP_* 环境变量；也可显式配置：
-//
-//	WithMetricOTLPHTTPReader(
-//		otlpmetrichttp.WithEndpoint("otel-collector:4318"),
-//		otlpmetrichttp.WithInsecure(),
-//	)
-func WithMetricOTLPHTTPReader(opts ...otlpmetrichttp.Option) MetricOption {
-	exporter, err := otlpmetrichttp.New(context.Background(), opts...)
-	if err != nil {
-		panic(fmt.Sprintf("telemetry: failed to create OTLP/HTTP metric exporter: %v", err))
-	}
-	return WithMetricReader(sdkmetric.NewPeriodicReader(exporter))
-}
-
-func WithMetricStdoutReader() MetricOption {
-	exporter, err := stdoutmetric.New(
-		stdoutmetric.WithPrettyPrint(),
-	)
-	if err != nil {
-		panic(fmt.Sprintf("telemetry: failed to create stdout metric exporter: %v", err))
-	}
-	return WithMetricReader(sdkmetric.NewPeriodicReader(
-		exporter,
-		sdkmetric.WithInterval(5*time.Second), // default 1m, for test 5s
-	))
-}
-
 type metricComponent struct {
 	provider       metric.MeterProvider
 	options        []sdkmetric.Option
@@ -162,15 +112,18 @@ func (c *metricComponent) Init() context.CancelFunc {
 	}
 }
 
-func NewMetric(opts ...MetricOption) core.Component {
+// NewMetricComponent 构造负责初始化和关闭 MeterProvider 的应用组件，默认采集 Go runtime 指标。
+func NewMetricComponent(opts ...MetricOption) core.Component {
 	c := &metricComponent{runtime: true} // 默认开启 Go runtime 指标，可用 WithoutMetricRuntime 关闭
-	// if len(opts) == 0 {
-	// 	opts = append(opts, WithMetricStdoutReader())
-	// }
 	for _, opt := range opts {
 		opt(c)
 	}
 	return c
+}
+
+// NewMetric 是 NewMetricComponent 的兼容入口。
+func NewMetric(opts ...MetricOption) core.Component {
+	return NewMetricComponent(opts...)
 }
 
 func Meter() metric.Meter {

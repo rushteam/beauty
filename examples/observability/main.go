@@ -12,7 +12,7 @@
 //     trace 在 HTTP → gRPC 之间串联；
 //   - 熔断器状态：pkg/resilience/circuitbreaker 的状态经 ObservableGauge 暴露；
 //   - 业务指标：自定义 counter；
-//   - Go runtime：telemetry.WithMetric 默认开启；
+//   - Go runtime：telemetry.NewMetricComponent 默认开启；
 //   - 日志：slog 经 logger.NewTraceHandler 自动带 trace_id/span_id，可与 Tempo 中的 trace 对照。
 package main
 
@@ -34,6 +34,7 @@ import (
 	"github.com/rushteam/beauty/pkg/service/grpcserver"
 	"github.com/rushteam/beauty/pkg/service/logger"
 	"github.com/rushteam/beauty/pkg/service/telemetry"
+	"github.com/rushteam/beauty/pkg/service/telemetry/beautyotel"
 	"github.com/rushteam/beauty/pkg/service/webserver"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -69,6 +70,12 @@ func main() {
 		slog.Error("创建 metric exporter 失败", "err", err)
 		os.Exit(1)
 	}
+	traceExporter, err := otlptracegrpc.New(context.Background(),
+		otlptracegrpc.WithEndpoint(*otlp), otlptracegrpc.WithInsecure())
+	if err != nil {
+		slog.Error("创建 trace exporter 失败", "err", err)
+		os.Exit(1)
+	}
 
 	d, err := newDemo(*grpcAddr)
 	if err != nil {
@@ -78,11 +85,11 @@ func main() {
 
 	resAttrs := []attribute.KeyValue{semconv.ServiceVersion("v1.0.0"), attribute.String("deployment.environment.name", "dev")}
 	opts := []beauty.Option{
-		beauty.WithTrace(
+		beautyotel.WithTrace(
 			telemetry.WithTraceServiceName(serviceName, resAttrs...),
-			telemetry.WithTraceOTLPGRPCExporter(otlptracegrpc.WithEndpoint(*otlp), otlptracegrpc.WithInsecure()),
+			telemetry.WithTraceExporter(traceExporter),
 		),
-		beauty.WithMetric(
+		beautyotel.WithMetric(
 			telemetry.WithMetricServiceName(serviceName, resAttrs...),
 			// 看板按 1m 窗口计算速率，SDK 默认 60s 的上报间隔太稀疏
 			telemetry.WithMetricReader(sdkmetric.NewPeriodicReader(metricExporter, sdkmetric.WithInterval(10*time.Second))),

@@ -12,7 +12,6 @@ import (
 	"github.com/rushteam/beauty/pkg/service/core"
 	"github.com/rushteam/beauty/pkg/service/discover"
 	"github.com/rushteam/beauty/pkg/service/logger"
-	"github.com/rushteam/beauty/pkg/service/telemetry"
 )
 
 var (
@@ -75,14 +74,6 @@ func WithComponent(c core.Component) Option {
 			logger.Info(fmt.Sprintf("component %s stopping...", c.Name()))
 		})
 	}
-}
-
-func WithTrace(opts ...telemetry.TraceOption) Option {
-	return WithComponent(telemetry.NewTracer(opts...))
-}
-
-func WithMetric(opts ...telemetry.MetricOption) Option {
-	return WithComponent(telemetry.NewMetric(opts...))
 }
 
 // Service ..

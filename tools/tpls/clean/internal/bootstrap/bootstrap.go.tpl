@@ -6,6 +6,7 @@ import (
 	nethttp "net/http"
 
 	"github.com/rushteam/beauty"
+	"github.com/rushteam/beauty/pkg/service/telemetry"
 	"github.com/rushteam/beauty/pkg/service/webserver"
 
 	httpadapter "{{.ImportPath}}internal/adapter/http"
@@ -32,6 +33,6 @@ func New(cfg *config.Config) *beauty.App {
 		beauty.WithService(webserver.New(cfg.HTTP.Addr, mux,
 			webserver.WithServiceName(cfg.App),
 		)),
-		beauty.WithTrace(),
+		beauty.WithComponent(telemetry.NewTracer()),
 	)
 }

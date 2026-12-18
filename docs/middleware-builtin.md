@@ -156,12 +156,12 @@ HTTP / gRPC 请求指标（请求数、耗时直方图、在途请求数）由�
 
 这些 instrumentation 会按 OTel 语义约定上报标准指标（如 `http.server.request.duration`、`rpc.server.duration` 等），指标名与标签遵循上游约定，随版本演进，不在框架内重复定义。
 
-只需配合 `beauty.WithMetric(...)` 初始化 OTel MeterProvider，指标即可实际上报：
+只需配合 `beauty.WithComponent(telemetry.NewMetricComponent(...))` 初始化 OTel MeterProvider，指标即可实际上报：
 
 ```go
-metricExporter, _ := prometheus.New()
+metricReader, _ := prometheus.New()
 app := beauty.New(
-    beauty.WithMetric(telemetry.WithMetricReader(metricExporter)),
+    beauty.WithComponent(telemetry.NewMetricComponent(telemetry.WithMetricReader(metricReader))),
     // ...
 )
 ```

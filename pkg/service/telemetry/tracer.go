@@ -2,12 +2,8 @@ package telemetry
 
 import (
 	"context"
-	"fmt"
 
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
-	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
@@ -64,52 +60,9 @@ func WithTraceSampler(sampler sdktrace.Sampler) TraceOption {
 	return WithTraceProviderOption(sdktrace.WithSampler(sampler))
 }
 
+// WithTraceExporter 注入调用方创建的 span exporter，由 TracerProvider 管理其生命周期。
 func WithTraceExporter(exporter sdktrace.SpanExporter, opts ...sdktrace.BatchSpanProcessorOption) TraceOption {
 	return WithTraceProviderOption(sdktrace.WithBatcher(exporter, opts...))
-}
-
-func WithTraceStdoutExporter() TraceOption {
-	exporter, err := stdouttrace.New(
-		stdouttrace.WithPrettyPrint(),
-	)
-	if err != nil {
-		panic(fmt.Sprintf("telemetry: failed to create stdout trace exporter: %v", err))
-	}
-	return WithTraceProviderOption(
-		sdktrace.WithBatcher(exporter),
-		sdktrace.WithSampler(sdktrace.AlwaysSample()),
-	)
-}
-
-// WithTraceOTLPGRPCExporter 通过 OTLP/gRPC（默认端口 4317）上报 trace 到 Collector
-// （otel-collector / Tempo / Jaeger 等）。不传 opts 时自动读取标准 OTEL_EXPORTER_OTLP_* 环境变量；
-// 也可显式配置：
-//
-//	WithTraceOTLPGRPCExporter(
-//		otlptracegrpc.WithEndpoint("otel-collector:4317"),
-//		otlptracegrpc.WithInsecure(), // 无 TLS 的内网 Collector
-//	)
-func WithTraceOTLPGRPCExporter(opts ...otlptracegrpc.Option) TraceOption {
-	exporter, err := otlptracegrpc.New(context.Background(), opts...)
-	if err != nil {
-		panic(fmt.Sprintf("telemetry: failed to create OTLP/gRPC trace exporter: %v", err))
-	}
-	return WithTraceProviderOption(sdktrace.WithBatcher(exporter))
-}
-
-// WithTraceOTLPHTTPExporter 通过 OTLP/HTTP（默认端口 4318）上报 trace。
-// 不传 opts 时自动读取标准 OTEL_EXPORTER_OTLP_* 环境变量；也可显式配置：
-//
-//	WithTraceOTLPHTTPExporter(
-//		otlptracehttp.WithEndpoint("otel-collector:4318"),
-//		otlptracehttp.WithInsecure(),
-//	)
-func WithTraceOTLPHTTPExporter(opts ...otlptracehttp.Option) TraceOption {
-	exporter, err := otlptracehttp.New(context.Background(), opts...)
-	if err != nil {
-		panic(fmt.Sprintf("telemetry: failed to create OTLP/HTTP trace exporter: %v", err))
-	}
-	return WithTraceProviderOption(sdktrace.WithBatcher(exporter))
 }
 
 func (c *traceComponent) Init() context.CancelFunc {
@@ -139,15 +92,18 @@ func (c *traceComponent) Init() context.CancelFunc {
 	}
 }
 
-func NewTracer(opts ...TraceOption) core.Component {
+// NewTraceComponent 构造负责初始化和关闭 TracerProvider 的应用组件。
+func NewTraceComponent(opts ...TraceOption) core.Component {
 	c := &traceComponent{}
-	// if len(opts) == 0 {
-	// 	opts = append(opts, WithTraceStdoutExporter())
-	// }
 	for _, opt := range opts {
 		opt(c)
 	}
 	return c
+}
+
+// NewTracer 是 NewTraceComponent 的兼容入口。
+func NewTracer(opts ...TraceOption) core.Component {
+	return NewTraceComponent(opts...)
 }
 
 func SpanFromContext(ctx context.Context, spanName string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {

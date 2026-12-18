@@ -12,7 +12,7 @@ import (
 //
 // 遵循 OpenTelemetry GenAI 语义约定(gen_ai.*)的 agent 中间件。
 // 本包不直接依赖 OTel SDK——通过回调接口注入,由使用方桥接到
-// beauty 核心的 WithTrace/WithMetric 或直接用 OTel API。
+// beauty 的 telemetry 组件或直接用 OTel API。
 // 这保持了 contrib/llm 零外部依赖的原则。
 
 // SpanKind 标识 span 类型。

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"time"
 
 	"{{.ImportPath}}internal/config"
 	"{{.ImportPath}}internal/endpoint/router"
@@ -13,8 +14,10 @@ import (
 	"{{.ImportPath}}internal/infra/logger"
 
 	"github.com/rushteam/beauty"
-	"github.com/rushteam/beauty/pkg/service/telemetry"
 	"github.com/rushteam/beauty/pkg/service/discover/etcdv3"
+	"github.com/rushteam/beauty/pkg/service/telemetry"
+	"go.opentelemetry.io/otel/exporters/stdout/stdoutmetric"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 )
 
 var (
@@ -58,6 +61,12 @@ func main() {
 		}))
 	}
 
+	metricExporter, err := stdoutmetric.New(stdoutmetric.WithPrettyPrint())
+	if err != nil {
+		log.Fatalf("创建指标导出器失败: %v", err)
+	}
+	metricReader := sdkmetric.NewPeriodicReader(metricExporter, sdkmetric.WithInterval(5*time.Second))
+
 	// 创建应用
 	app := beauty.New(
 		// 基础服务
@@ -67,10 +76,10 @@ func main() {
 		registryOption,
 		
 		// 链路追踪
-		beauty.WithTrace(),
+		beauty.WithComponent(telemetry.NewTracer()),
 		
 		// 指标监控
-		beauty.WithMetric(telemetry.WithMetricStdoutReader()),
+		beauty.WithComponent(telemetry.NewMetric(telemetry.WithMetricReader(metricReader))),
 	)
 
 	// 启动应用

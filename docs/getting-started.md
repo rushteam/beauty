@@ -332,6 +332,8 @@ import (
 	"github.com/rushteam/beauty"
 	"github.com/rushteam/beauty/pkg/service/logger"
 	tracing "github.com/rushteam/beauty/pkg/service/telemetry"
+	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 func main() {
@@ -343,9 +345,16 @@ func main() {
 		_, _ = w.Write([]byte("ok"))
 	})
 
+	exporter, err := stdouttrace.New(stdouttrace.WithPrettyPrint())
+	if err != nil {
+		panic(err)
+	}
 	app := beauty.New(
-		beauty.WithTrace(tracing.WithTraceStdoutExporter()), // or WithTraceOTLPGRPCExporter in prod
-		beauty.WithMetric(),
+		beauty.WithComponent(tracing.NewTraceComponent(
+			tracing.WithTraceExporter(exporter),
+			tracing.WithTraceSampler(sdktrace.AlwaysSample()),
+		)),
+		beauty.WithComponent(tracing.NewMetricComponent()),
 		beauty.WithWebServer(":8080", mux),
 	)
 	if err := app.Start(context.Background()); err != nil {

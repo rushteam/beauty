@@ -16,7 +16,7 @@ func TestWithMetricExemplarFilter(t *testing.T) {
 		t.Fatalf("expected 1 metric option appended, got %d", len(c.options))
 	}
 
-	comp := NewMetric(
+	comp := NewMetricComponent(
 		WithoutMetricRuntime(), // 避免后台 runtime 采集干扰测试
 		WithMetricExemplarFilter(exemplar.AlwaysOffFilter),
 	)

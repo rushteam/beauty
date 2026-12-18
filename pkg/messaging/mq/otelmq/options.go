@@ -7,7 +7,7 @@ import (
 )
 
 // Option 配置 otelmq 组件(Publisher / Trace)。未设置时使用全局 TracerProvider
-// 与 TextMapPropagator——与 beauty.WithTrace() 配置的传播器一致。
+// 与 TextMapPropagator——与 telemetry.NewTraceComponent 配置的传播器一致。
 type Option func(*config)
 
 type config struct {

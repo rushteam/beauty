@@ -103,8 +103,8 @@ func main() {
 	app := beauty.New(
 		// beauty.WithService(s, s2),
 		// beauty.WithRegistry(discover.NewNoop()),
-		beauty.WithTrace(),
-		beauty.WithMetric(tracing.WithMetricReader(metricExprter)),
+		beauty.WithComponent(tracing.NewTraceComponent()),
+		beauty.WithComponent(tracing.NewMetricComponent(tracing.WithMetricReader(metricExprter))),
 		beauty.WithRegistry(etcdv3.NewRegistry(&etcdv3.Config{
 			Endpoints: []string{
 				"127.0.0.1:2379",

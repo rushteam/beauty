@@ -119,15 +119,15 @@ Beauty servers (HTTP/gRPC) integrate `otelhttp` / `otelgrpc`, which:
 
 Async MQ uses [`contrib/kafka`](../contrib/kafka) with built-in kotel (Kafka), or opt-in [`pkg/messaging/mq/otelmq`](../pkg/messaging/mq/otelmq) (InProc/NATS, etc.). See "MQ Async Tracing" below for details.
 
-This depends on correct configuration of the global `TextMapPropagator`. **As long as you call `beauty.WithTrace()`, W3C TraceContext + Baggage are enabled automatically**—no extra setup required.
+This depends on correct configuration of the global `TextMapPropagator`. **As long as you call `beauty.WithComponent(telemetry.NewTraceComponent())`, W3C TraceContext + Baggage are enabled automatically**—no extra setup required.
 
 ### W3C TraceContext (default, recommended)
 
 ```go
 app := beauty.New(
-    beauty.WithTrace(
+    beauty.WithComponent(telemetry.NewTraceComponent(
         telemetry.WithTraceExporter(yourExporter),
-    ),
+    )),
     beauty.WithWebServer(":8080", mux),
     beauty.WithGrpcServer(":9090", register),
 )
@@ -147,10 +147,10 @@ Once enabled, the following headers are handled automatically (per the [W3C Trac
 import "go.opentelemetry.io/contrib/propagators/b3"
 
 app := beauty.New(
-    beauty.WithTrace(
+    beauty.WithComponent(telemetry.NewTraceComponent(
         telemetry.WithTraceExporter(yourExporter),
         telemetry.WithTracePropagator(b3.New()), // add B3; W3C is still retained
-    ),
+    )),
 )
 ```
 
@@ -260,10 +260,10 @@ import (
 func main() {
     app := beauty.New(
         // OTel trace: W3C (default) + B3 (legacy system compatibility)
-        beauty.WithTrace(
+        beauty.WithComponent(telemetry.NewTraceComponent(
             telemetry.WithTraceExporter(yourExporter),
             telemetry.WithTracePropagator(b3.New()),
-        ),
+        )),
 
         // HTTP server: mount metadata propagation middleware
         beauty.WithWebServer(":8080", mux,

@@ -193,8 +193,8 @@ func main() {
             grpcserver.WithServiceName("[service-name]"),
             // grpcserver.WithAutoServiceDiscovery(registry),
         )),
-        // beauty.WithTrace(...),
-        // beauty.WithMetric(...),
+        // beauty.WithComponent(telemetry.NewTraceComponent(...)),
+        // beauty.WithComponent(telemetry.NewMetricComponent(...)),
     )
 
     if err := app.Start(ctx); err != nil {
@@ -242,7 +242,7 @@ webserver.WithAuth(authMiddleware),
 
 ```go
 // [Describe: trace/metric/log configuration]
-// Example: beauty.WithTrace(...), beauty.WithMetric(...)
+// Example: beauty.WithComponent(telemetry.NewTraceComponent(...)), beauty.WithComponent(telemetry.NewMetricComponent(...))
 ```
 
 ---

@@ -156,12 +156,12 @@ HTTP and gRPC request metrics (request count, duration histogram, in-flight requ
 
 These instrumentations report standard metrics per OTel semantic conventions (e.g. `http.server.request.duration`, `rpc.server.duration`). Metric names and labels follow upstream conventions and evolve with versions; they are not redefined inside the framework.
 
-Initialize an OTel MeterProvider with `beauty.WithMetric(...)` and metrics will be exported:
+Initialize an OTel MeterProvider with `beauty.WithComponent(telemetry.NewMetricComponent(...))` and metrics will be exported:
 
 ```go
-metricExporter, _ := prometheus.New()
+metricReader, _ := prometheus.New()
 app := beauty.New(
-    beauty.WithMetric(telemetry.WithMetricReader(metricExporter)),
+    beauty.WithComponent(telemetry.NewMetricComponent(telemetry.WithMetricReader(metricReader))),
     // ...
 )
 ```

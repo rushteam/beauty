@@ -15,6 +15,8 @@ import (
 	"github.com/rushteam/beauty/pkg/service/telemetry"
 	"github.com/rushteam/beauty/pkg/service/webserver"
 	"github.com/rushteam/beauty/pkg/transport/ws"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 )
 
 //go:embed index.html
@@ -36,7 +38,13 @@ func main() {
 		beauty.WithWebServer(":8080", rooms.handler(), webserver.WithServiceName("voice-room")),
 	}
 	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") != "" {
-		opts = append(opts, beauty.WithMetric(telemetry.WithMetricOTLPHTTPReader()))
+		exporter, err := otlpmetrichttp.New(context.Background())
+		if err != nil {
+			panic(err)
+		}
+		opts = append(opts, beauty.WithComponent(telemetry.NewMetricComponent(
+			telemetry.WithMetricReader(sdkmetric.NewPeriodicReader(exporter)),
+		)))
 		rooms.quality = newVoiceQualityMetrics()
 	}
 	app := beauty.New(opts...)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"time"
 
 	"{{.ImportPath}}internal/config"
 	"{{.ImportPath}}internal/infra/conf"
@@ -16,8 +17,10 @@ import (
 	{{end}}	{{if .EnableCron}}"{{.ImportPath}}internal/endpoint/job"
 	{{end}}
 	"github.com/rushteam/beauty"
-	"github.com/rushteam/beauty/pkg/service/telemetry"
 	"github.com/rushteam/beauty/pkg/service/discover/etcdv3"
+	"github.com/rushteam/beauty/pkg/service/telemetry"
+	"go.opentelemetry.io/otel/exporters/stdout/stdoutmetric"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	{{if .EnableGrpc}}"github.com/rushteam/beauty/pkg/service/grpcserver"
 	grpcpkg "google.golang.org/grpc"
 	{{end}}
@@ -98,10 +101,15 @@ func main() {
 	}
 
 	// 链路追踪
-	options = append(options, beauty.WithTrace())
+	options = append(options, beauty.WithComponent(telemetry.NewTracer()))
 
 	// 指标监控
-	options = append(options, beauty.WithMetric(telemetry.WithMetricStdoutReader()))
+	metricExporter, err := stdoutmetric.New(stdoutmetric.WithPrettyPrint())
+	if err != nil {
+		log.Fatalf("创建指标导出器失败: %v", err)
+	}
+	metricReader := sdkmetric.NewPeriodicReader(metricExporter, sdkmetric.WithInterval(5*time.Second))
+	options = append(options, beauty.WithComponent(telemetry.NewMetric(telemetry.WithMetricReader(metricReader))))
 
 	// 创建应用
 	app := beauty.New(options...)

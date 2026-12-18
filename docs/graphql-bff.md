@@ -40,6 +40,7 @@ import (
     gql "github.com/rushteam/beauty/contrib/graphql"
     "github.com/rushteam/beauty/contrib/graphql/complexity"
     "github.com/rushteam/beauty/contrib/graphql/subscription"
+    "github.com/rushteam/beauty/pkg/service/telemetry"
     "your-project/graph/generated"
 )
 
@@ -59,7 +60,7 @@ func main() {
             gql.WithTransport(subscription.WSTransport()),
             gql.WithTransport(subscription.SSETransport()),
         )),
-        beauty.WithTrace(...),
+        beauty.WithComponent(telemetry.NewTraceComponent()),
     )
     app.Start(context.Background())
 }

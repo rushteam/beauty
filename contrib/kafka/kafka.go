@@ -16,7 +16,7 @@
 // 可用 WithStartFromEnd 改为从最新开始(忽略历史)。已有 committed offset 时
 // 从上次提交的位置续读,不受此设置影响。
 //
-// OTel:默认启用 kotel(使用全局 TracerProvider/MeterProvider/Propagator;未配 beauty.WithTrace
+// OTel:默认启用 kotel(使用全局 TracerProvider/MeterProvider/Propagator;未配置全局 provider
 // 时为 noop)。可用 WithoutOTel 关闭。Kafka 场景优先用本模块内置 kotel,不必再套
 // pkg/mq/otelmq(避免双重 Inject);otelmq 仍适用于 InProc/NATS 等非 franz 传输。
 //

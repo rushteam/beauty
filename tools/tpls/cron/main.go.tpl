@@ -14,6 +14,7 @@ import (
 
 	"github.com/rushteam/beauty"
 	"github.com/rushteam/beauty/pkg/service/discover/etcdv3"
+	"github.com/rushteam/beauty/pkg/service/telemetry"
 )
 
 var (
@@ -68,7 +69,7 @@ func main() {
 		registryOption,
 		
 		// 链路追踪
-		beauty.WithTrace(),
+		beauty.WithComponent(telemetry.NewTracer()),
 	)
 
 	// 启动应用

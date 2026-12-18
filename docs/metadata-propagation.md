@@ -119,15 +119,15 @@ Beauty 服务端（HTTP/gRPC）已接入 `otelhttp` / `otelgrpc`，它们负责�
 
 异步 MQ 用 [`contrib/kafka`](../contrib/kafka) 内置 kotel（Kafka），或 opt-in 的 [`pkg/messaging/mq/otelmq`](../pkg/messaging/mq/otelmq)（InProc/NATS 等）。详见下方「MQ 异步链路」。
 
-这依赖全局 `TextMapPropagator` 的正确配置。**只要调用了 `beauty.WithTrace()`，W3C TraceContext + Baggage 就会自动启用**，无需额外操作。
+这依赖全局 `TextMapPropagator` 的正确配置。**只要调用了 `beauty.WithComponent(telemetry.NewTraceComponent())`，W3C TraceContext + Baggage 就会自动启用**，无需额外操作。
 
 ### W3C TraceContext（默认，推荐）
 
 ```go
 app := beauty.New(
-    beauty.WithTrace(
+    beauty.WithComponent(telemetry.NewTraceComponent(
         telemetry.WithTraceExporter(yourExporter),
-    ),
+    )),
     beauty.WithWebServer(":8080", mux),
     beauty.WithGrpcServer(":9090", register),
 )
@@ -147,10 +147,10 @@ app := beauty.New(
 import "go.opentelemetry.io/contrib/propagators/b3"
 
 app := beauty.New(
-    beauty.WithTrace(
+    beauty.WithComponent(telemetry.NewTraceComponent(
         telemetry.WithTraceExporter(yourExporter),
         telemetry.WithTracePropagator(b3.New()), // 追加 B3，W3C 依然保留
-    ),
+    )),
 )
 ```
 
@@ -260,10 +260,10 @@ import (
 func main() {
     app := beauty.New(
         // OTel trace：W3C（默认）+ B3（兼容旧系统）
-        beauty.WithTrace(
+        beauty.WithComponent(telemetry.NewTraceComponent(
             telemetry.WithTraceExporter(yourExporter),
             telemetry.WithTracePropagator(b3.New()),
-        ),
+        )),
 
         // HTTP 服务：挂载 metadata 透传中间件
         beauty.WithWebServer(":8080", mux,

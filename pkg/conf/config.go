@@ -11,6 +11,8 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/viper"
+
+	"github.com/rushteam/beauty/pkg/service/core"
 )
 
 // options 控制 Loader 的行为，通过 Option 函数设置。
@@ -53,13 +55,8 @@ func decoderOpts(strict bool) []viper.DecoderConfigOption {
 // New() 永久阻塞导致进程卡在启动阶段（K8s 会在就绪前 evict）。
 const initialLoadTimeout = 10 * time.Second
 
-// Loader 统一配置加载接口。
-// Unmarshal 将当前配置反序列化到 dst（热加载后再次调用可拿到新值）。
-// Watch 在每次配置变更时异步调用 fn，ctx 取消后停止监听。
-type Loader interface {
-	Unmarshal(dst any) error
-	Watch(ctx context.Context, fn func())
-}
+// Loader 是配置加载器接口，供本地和远程配置实现共用。
+type Loader = core.ConfigLoader
 
 // fileLoader 基于本地文件 + fsnotify 的实现。
 type fileLoader struct {

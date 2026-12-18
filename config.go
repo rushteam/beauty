@@ -3,7 +3,7 @@ package beauty
 import (
 	"context"
 
-	"github.com/rushteam/beauty/pkg/conf"
+	"github.com/rushteam/beauty/pkg/service/core"
 	"github.com/rushteam/beauty/pkg/service/logger"
 )
 
@@ -20,12 +20,12 @@ import (
 //	)
 //
 // 远程坏配置不会覆盖上一份可用值（见 pkg/conf 的先校验后提交）。
-func WithConfig[T any](loader conf.Loader, onChange func(cfg *T)) Option {
+func WithConfig[T any](loader core.ConfigLoader, onChange func(cfg *T)) Option {
 	return WithComponent(&configComponent[T]{loader: loader, onChange: onChange})
 }
 
 type configComponent[T any] struct {
-	loader   conf.Loader
+	loader   core.ConfigLoader
 	onChange func(*T)
 }
 

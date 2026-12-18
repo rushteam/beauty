@@ -98,7 +98,7 @@ func main() {
 			webserver.WithServiceName(serviceName),
 			webserver.WithMiddleware(accesslog.HTTPMiddleware),
 		),
-		beauty.WithGrpcServer(*grpcAddr, func(*grpc.Server) {}, grpcserver.WithServiceName(serviceName)),
+		beauty.WithService(grpcserver.New(*grpcAddr, func(*grpc.Server) {}, grpcserver.WithServiceName(serviceName))),
 	}
 	if *load {
 		opts = append(opts, beauty.WithService(&loadGenerator{target: "http://localhost" + *httpAddr}))

@@ -47,6 +47,7 @@ sub := kafka.NewSubscriber([]string{"localhost:9092"}) // pub/sub 实现 pkg/mes
 	{Name: "kitex", Summary: "Kitex Thrift 服务端 + 服务发现 Resolver"},
 	{Name: "llm", Summary: "provider 无关 LLM 客户端 + agent 循环"},
 	{Name: "llmcheckpoint", Summary: "agent RunStore/CheckpointStore 持久化(SQLite/Redis)"},
+	{Name: "llmsandbox", Summary: "LLM shell 工具的操作系统工作区隔离"},
 	{Name: "llmservice", Summary: "把 llm/agent 包装为 beauty.Service"},
 	{Name: "llmsession", Summary: "agent 会话存储(SQLite/Redis)"},
 	{Name: "mcp", Summary: "Model Context Protocol server/client"},

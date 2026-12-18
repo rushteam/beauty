@@ -36,7 +36,7 @@ go get github.com/rushteam/beauty/contrib/spire@latest
 src := source.MTLSSource()
 authz := mtls.AuthorizeMemberOf("example.org")
 
-beauty.WithGrpcServer(":9090", register, grpcserver.WithMTLS(src, authz))
+beauty.WithService(grpcserver.New(":9090", register, grpcserver.WithMTLS(src, authz)))
 beauty.WithWebServer(":8443", mux, webserver.WithMTLS(src, authz))
 
 conn, _ := grpcclient.Dial("etcd://127.0.0.1:2379/my.svc", grpcclient.WithMTLS(src, authz))
@@ -54,12 +54,12 @@ defer source.Close()
 
 app := beauty.New(
     beauty.WithComponent(source), // 停机时自动 Close
-    beauty.WithGrpcServer(":9090", register,
+    beauty.WithService(grpcserver.New(":9090", register,
         grpcserver.WithGrpcServerOptions(source.ServerCredsOption(spire.AuthorizeAny())),
         grpcserver.WithGrpcServerUnaryInterceptor(
             spire.UnaryServerInterceptor(spire.WithAuthzSubject()),
         ),
-    ),
+    )),
     beauty.WithWebServer(":8443", mux,
         webserver.WithTLSConfig(source.MTLSServerConfig(spire.AuthorizeAny())),
         webserver.WithMiddleware(spire.HTTPMiddleware(spire.WithAuthzSubject())),

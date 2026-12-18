@@ -4,7 +4,7 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 提交遵循 [约定式提交](https://www.conventionalcommits.org/zh-hans/)。
-框架已发布语义化版本（当前 v1.8.0），`Unreleased` 记录尚未发版的变更；`tools` 单独维护语义化版本
+框架使用语义化版本，`Unreleased` 记录尚未发版的变更。`tools` 单独维护语义化版本
 （见 [tools/README.md](tools/README.md) 的更新日志）。
 
 ## [Unreleased]
@@ -15,7 +15,47 @@
 
 ### Changed
 
-- **遥测 API**：用 `beauty.WithComponent(telemetry.NewTraceComponent(...))` 和 `beauty.WithComponent(telemetry.NewMetricComponent(...))` 替换 `beauty.WithTrace` 和 `beauty.WithMetric`。在应用入口创建 OTLP 或 stdout exporter，通过 `telemetry.WithTraceExporter` 注入 trace exporter，或先用 `sdkmetric.NewPeriodicReader` 包装指标 exporter 再交给 `telemetry.WithMetricReader`。运行时指标仍由 `NewMetricComponent` 默认开启。`telemetry.NewTracer` 和 `telemetry.NewMetric` 保留为兼容入口。
+- **遥测 API（不兼容变更）**：用 `beautyotel.WithTrace` 和 `beautyotel.WithMetric` 替换 `beauty.WithTrace` 和 `beauty.WithMetric`，也可以通过 `beauty.WithComponent` 直接接入遥测组件。在应用入口创建 OTLP 或 stdout exporter，通过 `telemetry.WithTraceExporter` 注入 trace exporter，或先用 `sdkmetric.NewPeriodicReader` 包装指标 exporter 再交给 `telemetry.WithMetricReader`。运行时指标仍由 `NewMetricComponent` 默认开启。`telemetry.NewTracer` 和 `telemetry.NewMetric` 保留为兼容入口。
+- **gRPC API（不兼容变更）**：用 `beauty.WithService(grpcserver.New(addr, register, opts...))` 替换 `beauty.WithGrpcServer(addr, register, opts...)`。这样仅导入 `beauty` 的应用按需选择 gRPC。
+
+### Fixed
+
+- 修复并发调用 `telemetry.Meter` 和 `telemetry.SpanFromContext` 时的首次初始化竞争。
+- Web、gRPC 和 Cron 脚手架支持省略注册中心配置，`beauty add contrib` 目录补齐 `llmsandbox`。
+
+### 迁移指南
+
+#### 应用入口
+
+| 旧调用 | 新调用 | 需要导入 |
+| --- | --- | --- |
+| `beauty.WithGrpcServer(addr, register, opts...)` | `beauty.WithService(grpcserver.New(addr, register, opts...))` | `github.com/rushteam/beauty/pkg/service/grpcserver` |
+| `beauty.WithTrace(traceOpts...)` | `beautyotel.WithTrace(traceOpts...)` | `github.com/rushteam/beauty/pkg/service/telemetry/beautyotel` |
+| `beauty.WithMetric(metricOpts...)` | `beautyotel.WithMetric(metricOpts...)` | `github.com/rushteam/beauty/pkg/service/telemetry/beautyotel` |
+
+迁移 gRPC 时，可以把原来的注册回调和 `grpcserver.Option` 原样传给 `grpcserver.New`。
+遥测也可以直接用 `beauty.WithComponent(telemetry.NewTraceComponent(...))` 和
+`beauty.WithComponent(telemetry.NewMetricComponent(...))` 接入。已有的
+`telemetry.NewTracer` 和 `telemetry.NewMetric` 仍可使用。
+
+#### 遥测导出器
+
+在应用启动代码中创建所用的导出器并处理 `New` 返回的错误。原有 OTLP 选项可以继续传给对应的
+OpenTelemetry 构造函数，也可以继续使用 `OTEL_EXPORTER_OTLP_*` 环境变量。
+
+| 移除的 `telemetry` 便捷函数 | 调用的 OpenTelemetry 构造函数 |
+| --- | --- |
+| `WithTraceOTLPGRPCExporter` | `otlptracegrpc.New(ctx, opts...)`，包 `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc` |
+| `WithTraceOTLPHTTPExporter` | `otlptracehttp.New(ctx, opts...)`，包 `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp` |
+| `WithTraceStdoutExporter` | `stdouttrace.New(stdouttrace.WithPrettyPrint())`，包 `go.opentelemetry.io/otel/exporters/stdout/stdouttrace` |
+| `WithMetricOTLPGRPCReader` | `otlpmetricgrpc.New(ctx, opts...)`，包 `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc` |
+| `WithMetricOTLPHTTPReader` | `otlpmetrichttp.New(ctx, opts...)`，包 `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp` |
+| `WithMetricStdoutReader` | `stdoutmetric.New(stdoutmetric.WithPrettyPrint())`，包 `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric` |
+
+- **Trace** 导出器通过 `telemetry.WithTraceExporter(traceExporter)` 传给 `beautyotel.WithTrace`。旧 stdout 入口会采样所有 span，如需保留该行为，同时传入 `telemetry.WithTraceSampler(sdktrace.AlwaysSample())`，其中 `sdktrace` 是 `go.opentelemetry.io/otel/sdk/trace` 的别名。
+- **Metric** 导出器先用 `sdkmetric.NewPeriodicReader(metricExporter)` 包装成 reader，再通过 `telemetry.WithMetricReader(reader)` 传给 `beautyotel.WithMetric`，其中 `sdkmetric` 是 `go.opentelemetry.io/otel/sdk/metric` 的别名。旧 stdout 入口每 5 秒上报，迁移时可在创建 reader 时传入 `sdkmetric.WithInterval(5*time.Second)`。
+
+完整接入代码见 [OTLP/gRPC 示例](examples/observability/main.go)和 [OTLP/HTTP 指标示例](examples/webrtc-voice-room/main.go)。
 
 ## [1.8.0] - 2026-11-18
 

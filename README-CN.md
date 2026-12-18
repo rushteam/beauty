@@ -90,10 +90,10 @@ cd my-service && go run .
 
 ```go
 app := beauty.New(
-	beauty.WithWebServer(":8080", mux, beauty.WithServiceName("api")),
-	beauty.WithGrpcServer(":9090", func(s *grpc.Server) {
+	beauty.WithWebServer(":8080", mux, webserver.WithServiceName("api")),
+	beauty.WithService(grpcserver.New(":9090", func(s *grpc.Server) {
 		pb.RegisterGreeterServer(s, &greeter{})
-	}, beauty.WithServiceName("grpc")),
+	}, grpcserver.WithServiceName("grpc"))),
 	beauty.WithService(myCustomService), // 任意带 Start/String 的对象
 )
 app.Start(ctx) // 阻塞到收到信号;各服务一并停机

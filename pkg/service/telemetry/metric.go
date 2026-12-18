@@ -13,8 +13,6 @@ import (
 	"github.com/rushteam/beauty/pkg/service/core"
 )
 
-var meter metric.Meter
-
 type MetricOption func(c *metricComponent)
 
 // WithMetricReader 注入调用方创建的指标 reader，由 MeterProvider 管理其生命周期。
@@ -127,8 +125,5 @@ func NewMetric(opts ...MetricOption) core.Component {
 }
 
 func Meter() metric.Meter {
-	if meter == nil {
-		meter = otel.GetMeterProvider().Meter("beauty")
-	}
-	return meter
+	return otel.Meter("beauty")
 }

@@ -91,10 +91,10 @@ cd my-service && go run .
 
 ```go
 app := beauty.New(
-	beauty.WithWebServer(":8080", mux, beauty.WithServiceName("api")),
-	beauty.WithGrpcServer(":9090", func(s *grpc.Server) {
+	beauty.WithWebServer(":8080", mux, webserver.WithServiceName("api")),
+	beauty.WithService(grpcserver.New(":9090", func(s *grpc.Server) {
 		pb.RegisterGreeterServer(s, &greeter{})
-	}, beauty.WithServiceName("grpc")),
+	}, grpcserver.WithServiceName("grpc"))),
 	beauty.WithService(myCustomService), // anything with Start/String
 )
 app.Start(ctx) // blocks until signal; drains all services

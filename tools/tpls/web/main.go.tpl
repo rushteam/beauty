@@ -52,7 +52,7 @@ func main() {
 	slog.Info("启动服务", "name", cfg.GetAppName(), "version", Version)
 
 	// 创建服务注册器
-	var registryOption beauty.Option
+	registryOption := beauty.WithRegistry(nil)
 	if cfg.Registry.Type == "etcd" {
 		registryOption = beauty.WithRegistry(etcdv3.NewRegistry(&etcdv3.Config{
 			Endpoints: cfg.Registry.Endpoints,

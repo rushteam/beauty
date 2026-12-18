@@ -31,14 +31,14 @@ func main() {
 
 	app := beauty.New(
 		beauty.WithRegistry(registry),
-		beauty.WithGrpcServer(":9001", func(s *grpc.Server) {
+		beauty.WithService(grpcserver.New(":9001", func(s *grpc.Server) {
 			hsrv := health.NewServer()
 			grpc_health_v1.RegisterHealthServer(s, hsrv)
 			hsrv.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
 			slog.Info("user-svc registered gRPC health service")
 		},
 			grpcserver.WithServiceName("user-svc"),
-		),
+		)),
 	)
 
 	slog.Info("user-svc starting", "nacos", nacosAddr, "listen", ":9001")

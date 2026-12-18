@@ -108,7 +108,7 @@ flowchart TD
     START(["main() entry"]) --> NEW["beauty.New(...)"]
     NEW --> LOOP{"Iterate Options"}
     LOOP -->|"WithWebServer"| O1["+ HTTP Service"]
-    LOOP -->|"WithGrpcServer"| O2["+ gRPC Service"]
+    LOOP -->|"WithService(grpcserver.New(...))"| O2["+ gRPC Service"]
     LOOP -->|"WithCrontab"| O3["+ Cron Service"]
     LOOP -->|"WithService"| O4["+ Custom Service"]
     LOOP -->|"WithRegistry"| O5["+ Registry"]

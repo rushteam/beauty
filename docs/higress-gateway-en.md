@@ -93,11 +93,11 @@ func main() {
 
     app := beauty.New(
         beauty.WithRegistry(registry),
-        beauty.WithGrpcServer(":9001", func(s *grpc.Server) {
+        beauty.WithService(grpcserver.New(":9001", func(s *grpc.Server) {
             // register your gRPC services
         },
             grpcserver.WithServiceName("user-svc"),
-        ),
+        )),
     )
     app.Start(context.Background())
 }
@@ -234,10 +234,10 @@ spec:
 Inject a version label through the beauty service's metadata:
 
 ```go
-beauty.WithGrpcServer(":9001", registerFn,
+beauty.WithService(grpcserver.New(":9001", registerFn,
     grpcserver.WithServiceName("user-svc"),
     grpcserver.WithVersion("v2"),
-)
+))
 ```
 
 The instance metadata in Nacos becomes `{"kind":"grpc","protocol":"GRPC","version":"v2"}`.

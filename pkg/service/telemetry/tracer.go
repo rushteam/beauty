@@ -11,8 +11,6 @@ import (
 	"github.com/rushteam/beauty/pkg/service/core"
 )
 
-var tracer trace.Tracer
-
 type TraceOption func(c *traceComponent)
 
 type traceComponent struct {
@@ -71,7 +69,6 @@ func (c *traceComponent) Init() context.CancelFunc {
 		c.provider = sdktrace.NewTracerProvider(c.options...)
 	}
 	otel.SetTracerProvider(c.provider)
-	tracer = c.provider.Tracer("beauty")
 
 	// 设置 TextMapPropagator：默认 W3C TraceContext + Baggage，可通过 WithTracePropagator 追加。
 	// 没有这一步，otelhttp/otelgrpc 无法在服务间传递 trace，链路会断开。
@@ -107,8 +104,5 @@ func NewTracer(opts ...TraceOption) core.Component {
 }
 
 func SpanFromContext(ctx context.Context, spanName string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
-	if tracer == nil {
-		tracer = otel.GetTracerProvider().Tracer("beauty")
-	}
-	return tracer.Start(ctx, spanName, opts...)
+	return otel.Tracer("beauty").Start(ctx, spanName, opts...)
 }

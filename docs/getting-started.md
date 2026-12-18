@@ -69,6 +69,8 @@ Run: `go run .` then `curl http://localhost:8080/`.
 
 ## Adding gRPC
 
+Upgrading an existing service? See the [migration guide](../CHANGELOG.md#迁移指南) for replacements for the former gRPC and telemetry helpers.
+
 Compose HTTP and gRPC in one process — each listener is a separate service that shuts down together:
 
 ```go
@@ -101,9 +103,9 @@ func main() {
 
 	app := beauty.New(
 		beauty.WithWebServer(":8080", mux, webserver.WithServiceName("api")),
-		beauty.WithGrpcServer(":9090", func(s *grpc.Server) {
+		beauty.WithService(grpcserver.New(":9090", func(s *grpc.Server) {
 			pb.RegisterGreeterServer(s, &greeter{})
-		}, grpcserver.WithServiceName("greeter.rpc")),
+		}, grpcserver.WithServiceName("greeter.rpc"))),
 	)
 	if err := app.Start(context.Background()); err != nil {
 		panic(err)
@@ -270,12 +272,12 @@ registry := etcdv3.NewRegistry(&etcdv3.Config{
 
 app := beauty.New(
 	beauty.WithRegistry(registry),
-	beauty.WithGrpcServer(":9090", func(s *grpc.Server) {
+	beauty.WithService(grpcserver.New(":9090", func(s *grpc.Server) {
 		pb.RegisterGreeterServer(s, &greeter{})
 	},
 		grpcserver.WithServiceName("helloworld.rpc"),
 		grpcserver.WithMetadata(map[string]string{"env": "production"}),
-	),
+	)),
 )
 app.Start(ctx)
 ```

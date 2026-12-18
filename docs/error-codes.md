@@ -64,14 +64,14 @@ import (
     "github.com/rushteam/beauty/pkg/service/grpcserver"
 )
 
-beauty.WithGrpcServer(":9090", register,
+beauty.WithService(grpcserver.New(":9090", register,
     grpcserver.WithGrpcServerUnaryInterceptor(
         apperrors.GRPCUnaryServerInterceptor,
     ),
     grpcserver.WithGrpcServerStreamInterceptor(
         apperrors.GRPCStreamServerInterceptor,
     ),
-)
+))
 ```
 
 ### HTTP 服务端

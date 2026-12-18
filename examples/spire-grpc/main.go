@@ -70,7 +70,7 @@ func runServer(source *spire.Source, addr string) error {
 	// grpcserver 自动注册 health;handler 可为空或挂业务服务。
 	app := beauty.New(
 		beauty.WithComponent(source),
-		beauty.WithGrpcServer(addr, nil,
+		beauty.WithService(grpcserver.New(addr, nil,
 			grpcserver.WithGrpcServerOptions(source.ServerCredsOption(spire.AuthorizeAny())),
 			grpcserver.WithGrpcServerUnaryInterceptor(
 				spire.UnaryServerInterceptor(
@@ -90,7 +90,7 @@ func runServer(source *spire.Source, addr string) error {
 					return handler(ctx, req)
 				},
 			),
-		),
+		)),
 	)
 	slog.Info("spire mTLS gRPC server listening", "addr", addr)
 	return app.Start(context.Background())

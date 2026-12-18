@@ -7,8 +7,8 @@
 //	// HTTP
 //	webserver.New(addr, mux, webserver.WithMiddleware(cbmw.HTTPMiddleware()))
 //	// gRPC
-//	beauty.WithGrpcServer(addr, reg,
-//	    grpcserver.WithGrpcServerUnaryInterceptor(cbmw.UnaryServerInterceptor()))
+//	beauty.WithService(grpcserver.New(addr, reg,
+//	    grpcserver.WithGrpcServerUnaryInterceptor(cbmw.UnaryServerInterceptor())))
 package callbacks
 
 import (

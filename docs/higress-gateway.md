@@ -99,11 +99,11 @@ func main() {
 
     app := beauty.New(
         beauty.WithRegistry(registry),
-        beauty.WithGrpcServer(":9001", func(s *grpc.Server) {
+        beauty.WithService(grpcserver.New(":9001", func(s *grpc.Server) {
             // 注册你的 gRPC 服务
         },
             grpcserver.WithServiceName("user-svc"),
-        ),
+        )),
     )
     app.Start(context.Background())
 }
@@ -239,10 +239,10 @@ spec:
 通过 beauty 服务的 metadata 注入 version 标签：
 
 ```go
-beauty.WithGrpcServer(":9001", registerFn,
+beauty.WithService(grpcserver.New(":9001", registerFn,
     grpcserver.WithServiceName("user-svc"),
     grpcserver.WithVersion("v2"),
-)
+))
 ```
 
 Nacos 中实例 metadata 为 `{"kind":"grpc","protocol":"GRPC","version":"v2"}`。

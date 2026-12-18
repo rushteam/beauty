@@ -7,19 +7,13 @@ import (
 
 	"github.com/rushteam/beauty/pkg/service/console"
 	"github.com/rushteam/beauty/pkg/service/cron"
-	"github.com/rushteam/beauty/pkg/service/grpcserver"
 	"github.com/rushteam/beauty/pkg/service/pprof"
 	"github.com/rushteam/beauty/pkg/service/tcpserver"
 	"github.com/rushteam/beauty/pkg/service/webserver"
-	"google.golang.org/grpc"
 )
 
 func WithWebServer(addr string, mux http.Handler, opts ...webserver.Option) Option {
 	return WithService(webserver.New(addr, mux, opts...))
-}
-
-func WithGrpcServer(addr string, handler func(*grpc.Server), opts ...grpcserver.Option) Option {
-	return WithService(grpcserver.New(addr, handler, opts...))
 }
 
 // WithTcpServer 启动一个原生 TCP 服务。handler 处理每个接入的连接。

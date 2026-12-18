@@ -129,7 +129,7 @@ app := beauty.New(
         telemetry.WithTraceExporter(yourExporter),
     )),
     beauty.WithWebServer(":8080", mux),
-    beauty.WithGrpcServer(":9090", register),
+    beauty.WithService(grpcserver.New(":9090", register)),
 )
 ```
 
@@ -271,14 +271,14 @@ func main() {
         ),
 
         // gRPC 服务：挂载 metadata 透传拦截器
-        beauty.WithGrpcServer(":9090", register,
+        beauty.WithService(grpcserver.New(":9090", register,
             grpcserver.WithGrpcServerUnaryInterceptor(
                 propagation.GRPCServerUnaryInterceptor,
             ),
             grpcserver.WithGrpcServerStreamInterceptor(
                 propagation.GRPCServerStreamInterceptor,
             ),
-        ),
+        )),
     )
 
     app.Start(ctx)

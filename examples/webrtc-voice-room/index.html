@@ -245,6 +245,10 @@ function closeConnection(current) {
   current.connection = null;
   if (!connection) return;
   clearTimeout(connection.handshake);
+  clearTimeout(connection.mediaDeadline);
+  clearTimeout(connection.disconnectGrace);
+  clearTimeout(connection.recoveryDeadline);
+  clearInterval(connection.qualityTimer);
   connection.pc.close();
   if (connection.socket.readyState < WebSocket.CLOSING) connection.socket.close();
   for (const row of current.rows.values()) syncPlayer(row, null);
@@ -279,9 +283,53 @@ function retry(current) {
     end(current, '重连超时，请重新加入。');
     return;
   }
-  const delay = Math.min(500 * 2 ** current.attempt++, 4000);
+  const backoff = Math.min(500 * 2 ** current.attempt++, 4000);
+  const delay = backoff * (0.75 + Math.random() * 0.25);
   status('连接中断，正在重连…');
   current.retry = setTimeout(() => connect(current), delay);
+}
+
+async function sampleVoiceQuality(pc, previous) {
+  const stats = await pc.getStats();
+  const inbound = new Map();
+  const quality = {path: 'unknown'};
+  let received = 0, lost = 0, samples = 0, concealed = 0, emitted = 0, bufferDelay = 0;
+  const delta = (row, before, key) => Math.max(0, row[key] - before[key]) || 0;
+  for (const row of stats.values()) {
+    if (row.type === 'transport') {
+      const pair = stats.get(row.selectedCandidatePairId);
+      if (!pair) continue;
+      const local = stats.get(pair.localCandidateId);
+      const remote = stats.get(pair.remoteCandidateId);
+      const protocol = local?.relayProtocol;
+      quality.rtt = pair.currentRoundTripTime;
+      if (local?.candidateType === 'relay') {
+        quality.path = ['udp', 'tcp', 'tls'].includes(protocol) ? 'relay_' + protocol : 'relay';
+      } else if (remote?.candidateType === 'relay') {
+        quality.path = 'relay';
+      } else if (local && remote) {
+        quality.path = 'direct';
+      }
+    }
+    if (row.type !== 'inbound-rtp' || row.kind !== 'audio') continue;
+    inbound.set(row.id, row);
+    const before = previous.get(row.id);
+    if (!before || row.packetsReceived < before.packetsReceived) continue;
+    const packets = delta(row, before, 'packetsReceived');
+    if (packets > 0 && Number.isFinite(row.jitter)) {
+      quality.jitter = Math.max(quality.jitter ?? 0, row.jitter);
+    }
+    received += packets;
+    lost += delta(row, before, 'packetsLost');
+    samples += delta(row, before, 'totalSamplesReceived');
+    concealed += delta(row, before, 'concealedSamples');
+    emitted += delta(row, before, 'jitterBufferEmittedCount');
+    bufferDelay += delta(row, before, 'jitterBufferDelay');
+  }
+  if (received + lost > 0) quality.loss = lost / (received + lost);
+  if (samples > 0) quality.concealment = Math.min(1, concealed / samples);
+  if (emitted > 0) quality.jitterBuffer = bufferDelay / emitted;
+  return {quality, inbound};
 }
 
 function connect(current) {
@@ -297,16 +345,35 @@ function connect(current) {
     if (active() && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
   };
   const candidates = [];
+  let localCandidates;
   let messages = Promise.resolve();
+  let previousStats = new Map();
+  let sampling = false;
+
+  async function reportQuality() {
+    if (sampling || pc.connectionState !== 'connected') return;
+    sampling = true;
+    try {
+      const {quality, inbound} = await sampleVoiceQuality(pc, previousStats);
+      previousStats = inbound;
+      send({event: 'media.quality', data: quality});
+    } catch (error) {
+      console.debug('语音质量采样失败', error);
+    } finally {
+      sampling = false;
+    }
+  }
 
   if (current.attempt === 0) status('正在连接房间…');
   connection.handshake = setTimeout(() => {
     if (active()) retry(current);
-  }, 6000);
+  }, 10000);
 
   for (const track of current.stream.getTracks()) pc.addTrack(track, current.stream);
   pc.onicecandidate = ({candidate}) => {
-    if (candidate) send({event: 'candidate', data: candidate});
+    if (!candidate) return;
+    if (localCandidates) localCandidates.push(candidate);
+    else send({event: 'candidate', data: candidate});
   };
   pc.ontrack = ({streams: [stream]}) => {
     if (!active() || !stream) return;
@@ -322,14 +389,61 @@ function connect(current) {
       }
     };
   };
-  pc.onconnectionstatechange = () => {
+  function onMediaState() {
     if (!active()) return;
-    if (pc.connectionState === 'failed') retry(current);
-    if (pc.connectionState === 'connected') {
+    const state = pc.iceConnectionState;
+    if (pc.connectionState === 'connected' && (state === 'connected' || state === 'completed')) {
+      const recovered = Boolean(connection.recoveryDeadline);
+      clearTimeout(connection.mediaDeadline);
+      clearTimeout(connection.disconnectGrace);
+      clearTimeout(connection.recoveryDeadline);
+      connection.disconnectGrace = connection.recoveryDeadline = undefined;
+      if (connection.reportQuality && !connection.qualityTimer) {
+        send({event: 'media.connected'});
+        connection.qualityTimer = setInterval(reportQuality, 5000 + Math.random() * 500);
+      }
+      if (connection.reportQuality && recovered) send({event: 'media.recovered'});
+      connection.connected = true;
       current.attempt = 0;
       status('语音已连接');
+      return;
     }
-  };
+    if (state !== 'disconnected' && state !== 'failed' && pc.connectionState !== 'failed') return;
+    if (!connection.connected) {
+      if (state === 'failed' || pc.connectionState === 'failed') retry(current);
+      return;
+    }
+    if (connection.recoveryDeadline) return;
+    status('语音网络不稳定，正在恢复…');
+    if (!connection.disconnectGrace) {
+      // 让短暂的丢包先自行恢复，避免不必要的重协商。
+      connection.disconnectGrace = setTimeout(recoverMedia, 2000);
+    }
+  }
+  pc.onconnectionstatechange = pc.oniceconnectionstatechange = onMediaState;
+
+  function recoverMedia() {
+    connection.disconnectGrace = undefined;
+    if (!active()) return;
+    if (socket.readyState !== WebSocket.OPEN) return retry(current);
+    send({event: 'ice.restart'});
+    connection.recoveryDeadline = setTimeout(() => {
+      if (active()) retry(current);
+    }, 10000);
+  }
+
+  async function sendDescription(type) {
+    // 重启时，新代际候选必须排在对应的 SDP 之后。
+    localCandidates = [];
+    try {
+      const description = type === 'offer' ? await pc.createOffer() : await pc.createAnswer();
+      await pc.setLocalDescription(description);
+      send({event: type, data: pc.localDescription.sdp});
+      for (const candidate of localCandidates) send({event: 'candidate', data: candidate});
+    } finally {
+      localCandidates = undefined;
+    }
+  }
 
   socket.onopen = () => send({event: 'join', token: current.token});
   socket.onclose = () => { if (active()) retry(current); };
@@ -341,6 +455,11 @@ function connect(current) {
       switch (message.event) {
         case 'welcome': {
           clearTimeout(connection.handshake);
+          connection.mediaDeadline = setTimeout(() => {
+            if (active()) retry(current);
+          }, 15000);
+          connection.reportQuality = message.data.reportQuality;
+          if (message.data.iceServers) pc.setConfiguration({iceServers: message.data.iceServers});
           current.id = message.data.id;
           current.token = message.data.token;
           if (!current.release) {
@@ -360,25 +479,28 @@ function connect(current) {
           $('leave').disabled = false;
           $('close-room').disabled = false;
           status('已加入房间，正在连接语音…');
-          await pc.setLocalDescription(await pc.createOffer());
-          send({event: 'offer', data: pc.localDescription.sdp});
+          await sendDescription('offer');
           break;
         }
         case 'room.snapshot':
           showMembers(current, message.data);
+          break;
+        case 'ice.config':
+          pc.setConfiguration({iceServers: message.data});
           break;
         case 'answer':
         case 'offer':
           await pc.setRemoteDescription({type: message.event, sdp: message.data});
           for (const candidate of candidates.splice(0)) await addCandidate(candidate);
           if (message.event === 'offer') {
-            await pc.setLocalDescription(await pc.createAnswer());
-            send({event: 'answer', data: pc.localDescription.sdp});
+            await sendDescription('answer');
+            // 浏览器可能在 ICE 重协商期间保持 connected，因而没有新的状态事件。
+            onMediaState();
           }
           break;
         case 'candidate':
           if (pc.remoteDescription) await addCandidate(message.data);
-          else candidates.push(message.data);
+          else if (candidates.length < 256) candidates.push(message.data);
           break;
         case 'room.closed':
         case 'room.unavailable':

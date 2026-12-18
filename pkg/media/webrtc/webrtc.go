@@ -50,14 +50,22 @@ func NewAPI(opts ...APIOption) (*pion.API, error) {
 	if err := pion.RegisterDefaultInterceptors(me, ir); err != nil {
 		return nil, fmt.Errorf("webrtc: register default interceptors: %w", err)
 	}
-	return pion.NewAPI(pion.WithMediaEngine(me), pion.WithInterceptorRegistry(ir)), nil
+	return pion.NewAPI(
+		pion.WithMediaEngine(me), pion.WithInterceptorRegistry(ir), pion.WithSettingEngine(cfg.settingEngine),
+	), nil
 }
 
 // APIOption 配置 NewAPI。
 type APIOption func(*apiConfig)
 
 type apiConfig struct {
-	mediaEngine *pion.MediaEngine
+	mediaEngine   *pion.MediaEngine
+	settingEngine pion.SettingEngine
+}
+
+// WithSettingEngine 配置 Pion 传输设置，例如 ICE UDP 端口复用或公网地址映射。
+func WithSettingEngine(se pion.SettingEngine) APIOption {
+	return func(c *apiConfig) { c.settingEngine = se }
 }
 
 // WithMediaEngine 用自定义 MediaEngine(自行 RegisterCodec / RegisterHeaderExtension)

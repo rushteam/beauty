@@ -8,7 +8,7 @@
 //     用 WebSocket(如 pkg/ws)/其它承载(见 examples/webrtc-voice-room)。
 //   - 重协商模型(无 glare):客户端只在加入时发一次 offer(携带自己要推的轨道);此后
 //     成员进出导致的轨道增减,一律由服务端作为 offerer 推新 offer、客户端 answer。
-//     客户端永不二次 offer,从根上避免双方同时 offer 的碰撞(glare)。
+//     ICE 重启同样由服务端发 offer，客户端只发请求。
 //
 // 边界(机制而非策略):本包只管房间成员、轨道扇出转发(RTP 原样转发)、重协商与
 // trickle ICE。谁能进哪个房间(鉴权)、只开音频还是带视频、混流/主讲人检测/大小流、
@@ -30,9 +30,10 @@ import (
 
 // 信令事件名(与浏览器端约定一致)。
 const (
-	EventOffer     = "offer"
-	EventAnswer    = "answer"
-	EventCandidate = "candidate"
+	EventOffer      = "offer"
+	EventAnswer     = "answer"
+	EventCandidate  = "candidate"
+	EventRestartICE = "ice.restart"
 )
 
 // Message 是一条信令消息。Data 承载「自然的 JSON 值」:
@@ -51,8 +52,10 @@ func msg(event string, v any) Message {
 }
 
 const (
-	resyncMaxAttempts = 20
-	resyncRetryDelay  = 200 * time.Millisecond
+	resyncMaxAttempts    = 20
+	resyncRetryDelay     = 200 * time.Millisecond
+	iceRestartInterval   = 5 * time.Second
+	maxPendingCandidates = 256
 )
 
 // Room 是一个 SFU 会议室。零值不可用,用 NewRoom 构造。
@@ -121,11 +124,15 @@ type Participant struct {
 	pc   *pion.PeerConnection
 	send func(Message) error
 
-	negoMu sync.Mutex // 串行化本 pc 上的协商(加/删轨 + 发 offer)
+	negoMu         sync.Mutex // 串行化本 pc 上的协商(加/删轨 + 发 offer)
+	restartPending bool
+	lastRestart    time.Time
 
-	mu        sync.Mutex
-	pending   []pion.ICECandidateInit // 远端描述就绪前缓冲的候选
-	closeOnce sync.Once
+	mu                 sync.Mutex
+	pending            []pion.ICECandidateInit // 远端描述就绪前缓冲的候选
+	sendingDescription bool
+	localCandidates    []pion.ICECandidateInit
+	closeOnce          sync.Once
 }
 
 // ID 返回参会者 id。
@@ -146,9 +153,15 @@ func (r *Room) Join(id string, send func(Message) error) (*Participant, error) {
 		if c == nil {
 			return
 		}
-		if err := p.send(msg(EventCandidate, c.ToJSON())); err != nil {
-			slog.Debug("sfu: send candidate failed", "room", r.name, "peer", id, "err", err)
+		candidate := c.ToJSON()
+		p.mu.Lock()
+		if p.sendingDescription {
+			p.localCandidates = append(p.localCandidates, candidate)
+			p.mu.Unlock()
+			return
 		}
+		p.mu.Unlock()
+		p.sendCandidate(candidate)
 	})
 
 	// 参会者推上来的每路轨道 → 建一路本地转发轨道 → Pipe 扇出给其他人。
@@ -159,7 +172,9 @@ func (r *Room) Join(id string, send func(Message) error) (*Participant, error) {
 			slog.Debug("sfu: new local track failed", "room", r.name, "peer", id, "err", err)
 			return
 		}
-		r.addTrack(id, trackID, local)
+		if !r.addTrack(p, trackID, local) {
+			return
+		}
 		_ = webrtc.Pipe(context.Background(), remote, local) // 转发到轨道结束
 		r.removeTrack(trackID)
 	})
@@ -191,14 +206,9 @@ func (p *Participant) HandleSignal(m Message) error {
 			return fmt.Errorf("sfu: set remote offer: %w", err)
 		}
 		p.flushCandidates()
-		answer, err := p.pc.CreateAnswer(nil)
-		if err != nil {
-			return fmt.Errorf("sfu: create answer: %w", err)
-		}
-		if err := p.pc.SetLocalDescription(answer); err != nil {
-			return fmt.Errorf("sfu: set local answer: %w", err)
-		}
-		if err := p.send(msg(EventAnswer, answer.SDP)); err != nil {
+		if err := p.sendDescription(EventAnswer, func() (pion.SessionDescription, error) {
+			return p.pc.CreateAnswer(nil)
+		}); err != nil {
 			return err
 		}
 		// 初始握手完成后,把房间现有轨道同步给这个新人(并把它的轨道推给别人由 OnTrack 触发)。
@@ -220,6 +230,15 @@ func (p *Participant) HandleSignal(m Message) error {
 		go p.room.resync(0)
 		return nil
 
+	case EventRestartICE:
+		p.negoMu.Lock()
+		if p.pc.CurrentRemoteDescription() != nil && time.Since(p.lastRestart) >= iceRestartInterval {
+			p.restartPending = true
+		}
+		p.negoMu.Unlock()
+		p.room.syncPeer(p)
+		return nil
+
 	case EventCandidate:
 		var c pion.ICECandidateInit
 		if err := json.Unmarshal(m.Data, &c); err != nil {
@@ -227,6 +246,10 @@ func (p *Participant) HandleSignal(m Message) error {
 		}
 		p.mu.Lock()
 		if p.pc.RemoteDescription() == nil {
+			if len(p.pending) >= maxPendingCandidates {
+				p.mu.Unlock()
+				return fmt.Errorf("sfu: too many pending ICE candidates")
+			}
 			p.pending = append(p.pending, c) // 远端描述未就绪,先缓冲
 			p.mu.Unlock()
 			return nil
@@ -270,11 +293,16 @@ func (p *Participant) Close() error {
 	return nil
 }
 
-func (r *Room) addTrack(owner, id string, local *pion.TrackLocalStaticRTP) {
+func (r *Room) addTrack(owner *Participant, id string, local *pion.TrackLocalStaticRTP) bool {
 	r.mu.Lock()
-	r.tracks[id] = &trackEntry{owner: owner, local: local}
+	if r.peers[owner.id] != owner {
+		r.mu.Unlock()
+		return false
+	}
+	r.tracks[id] = &trackEntry{owner: owner.id, local: local}
 	r.mu.Unlock()
 	r.resync(0)
+	return true
 }
 
 func (r *Room) removeTrack(id string) {
@@ -310,7 +338,7 @@ func (r *Room) syncPeer(p *Participant) (deferredRetry bool) {
 	p.negoMu.Lock()
 	defer p.negoMu.Unlock()
 	// 初始 offer 由客户端发起；收到并应答之前，不抢先发重协商 offer。
-	if p.pc.CurrentRemoteDescription() == nil {
+	if p.pc.CurrentRemoteDescription() == nil || p.pc.SignalingState() == pion.SignalingStateClosed {
 		return false
 	}
 
@@ -333,6 +361,10 @@ func (r *Room) syncPeer(p *Participant) (deferredRetry bool) {
 	}
 
 	stable := p.pc.SignalingState() == pion.SignalingStateStable
+	restart := p.restartPending
+	if restart && !stable {
+		return true
+	}
 	changed := false
 	for id, s := range existing { // 移除已离场的
 		if _, ok := desired[id]; !ok {
@@ -349,29 +381,67 @@ func (r *Room) syncPeer(p *Participant) (deferredRetry bool) {
 			if !stable {
 				return true
 			}
-			if _, err := p.pc.AddTrack(t); err == nil {
+			if sender, err := p.pc.AddTrack(t); err == nil {
 				changed = true
+				// 持续读取 RTCP，让 Pion 的反馈拦截器处理接收端报告和协商出的 NACK。
+				go func() {
+					var buf [1600]byte
+					for {
+						if _, _, err := sender.Read(buf[:]); err != nil {
+							return
+						}
+					}
+				}()
 			}
 		}
 	}
-	if !changed {
+	if !changed && !restart {
 		return false
 	}
-	if err := p.renegotiate(); err != nil {
+	p.restartPending = false
+	if restart {
+		p.lastRestart = time.Now()
+	}
+	if err := p.sendDescription(EventOffer, func() (pion.SessionDescription, error) {
+		return p.pc.CreateOffer(&pion.OfferOptions{ICERestart: restart})
+	}); err != nil {
 		slog.Debug("sfu: renegotiate failed", "room", r.name, "peer", p.id, "err", err)
 		return true
 	}
 	return false
 }
 
-// renegotiate 由服务端作为 offerer 发起一次重协商。调用者须持有 p.negoMu。
-func (p *Participant) renegotiate() error {
-	offer, err := p.pc.CreateOffer(nil)
+// sendDescription 先发送 SDP 再发送这一轮收集到的候选。ICE 重启可能在 CreateOffer
+// 期间就开始收集，候选先到达会被对端视为另一 ICE 代际而丢弃。
+// 调用者须持有 p.negoMu。
+func (p *Participant) sendDescription(event string, create func() (pion.SessionDescription, error)) (err error) {
+	p.mu.Lock()
+	p.sendingDescription = true
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.sendingDescription = false
+		candidates := p.localCandidates
+		p.localCandidates = nil
+		p.mu.Unlock()
+		if err == nil {
+			for _, candidate := range candidates {
+				p.sendCandidate(candidate)
+			}
+		}
+	}()
+	desc, err := create()
 	if err != nil {
 		return err
 	}
-	if err := p.pc.SetLocalDescription(offer); err != nil {
+	if err := p.pc.SetLocalDescription(desc); err != nil {
 		return err
 	}
-	return p.send(msg(EventOffer, offer.SDP))
+	return p.send(msg(event, desc.SDP))
+}
+
+func (p *Participant) sendCandidate(candidate pion.ICECandidateInit) {
+	if err := p.send(msg(EventCandidate, candidate)); err != nil {
+		slog.Debug("sfu: send candidate failed", "room", p.room.name, "peer", p.id, "err", err)
+	}
 }

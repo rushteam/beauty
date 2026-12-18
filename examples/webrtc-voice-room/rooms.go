@@ -14,11 +14,13 @@ import (
 )
 
 type voiceRooms struct {
-	mu     sync.Mutex // 保护房间和会话状态，串行化快照发布。
-	rooms  map[string]*voiceRoom
-	api    *pion.API
-	expiry *delayqueue.Queue
-	grace  time.Duration
+	mu      sync.Mutex // 保护房间和会话状态，串行化快照发布。
+	rooms   map[string]*voiceRoom
+	api     *pion.API
+	expiry  *delayqueue.Queue
+	grace   time.Duration
+	ice     voiceICE
+	quality *voiceQualityMetrics
 }
 
 type voiceRoom struct {
@@ -50,9 +52,11 @@ type memberView struct {
 }
 
 type roomWelcome struct {
-	ID      string       `json:"id"`
-	Token   string       `json:"token"`
-	Members []memberView `json:"members"`
+	ID            string             `json:"id"`
+	Token         string             `json:"token"`
+	Members       []memberView       `json:"members"`
+	ICEServers    []browserICEServer `json:"iceServers,omitempty"`
+	ReportQuality bool               `json:"reportQuality,omitempty"`
 }
 
 func newVoiceRooms(api *pion.API, grace time.Duration) *voiceRooms {
@@ -65,7 +69,7 @@ func (s *voiceRooms) create() (roomID, token string) {
 	id := rand.Text()
 	owner := &roomMember{id: rand.Text(), token: rand.Text(), owner: true}
 	room := &voiceRoom{
-		id: id, media: sfu.NewRoom(s.api, sfu.WithName(id)),
+		id: id, media: sfu.NewRoom(s.api, sfu.WithName(id), sfu.WithICEServers(s.ice.server...)),
 		members: map[string]*roomMember{owner.token: owner},
 	}
 	s.mu.Lock()
@@ -106,7 +110,11 @@ func (s *voiceRooms) join(roomID, token string, send func(sfu.Message) error) (*
 	s.expiry.Cancel(member.token)
 	members := room.snapshot()
 	room.broadcast(members, link)
-	return link, roomWelcome{ID: member.id, Token: member.token, Members: members}, "", nil
+	return link, roomWelcome{
+		ID: member.id, Token: member.token, Members: members,
+		ICEServers:    s.ice.browserServers(time.Now(), member.id),
+		ReportQuality: s.quality != nil,
+	}, "", nil
 }
 
 func (s *voiceRooms) disconnect(link *roomLink) {

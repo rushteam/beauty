@@ -2,7 +2,9 @@ package sfu_test
 
 import (
 	"encoding/json"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +31,7 @@ type clientPeer struct {
 	pending   []pion.ICECandidateInit
 	gotAudio  chan struct{}
 	audioOnce sync.Once
+	packets   atomic.Uint64
 }
 
 func (c *clientPeer) handle(m sfu.Message) {
@@ -116,6 +119,7 @@ func addClient(t *testing.T, room *sfu.Room, api *pion.API, id string, stop <-ch
 			if _, _, err := remote.ReadRTP(); err != nil {
 				return
 			}
+			c.packets.Add(1)
 			c.audioOnce.Do(func() { close(c.gotAudio) })
 		}
 	})
@@ -131,6 +135,10 @@ func addClient(t *testing.T, room *sfu.Room, api *pion.API, id string, stop <-ch
 	if err != nil {
 		t.Fatalf("join %s: %v", id, err)
 	}
+	t.Cleanup(func() {
+		_ = p.Close()
+		_ = pc.Close()
+	})
 	// 客户端 → 服务端,同样串行。
 	c.toServer = serialize(t, func(m sfu.Message) { _ = p.HandleSignal(m) })
 
@@ -183,6 +191,58 @@ func addClient(t *testing.T, room *sfu.Room, api *pion.API, id string, stop <-ch
 	}
 	c.toServer(sfu.Message{Event: sfu.EventOffer, Data: mustJSON(offer.SDP)})
 	return c
+}
+
+func TestRoom_RestartICEKeepsVoiceSession(t *testing.T) {
+	api, err := webrtc.NewAPI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := sfu.NewRoom(api)
+	stop := make(chan struct{})
+	defer close(stop)
+	alice := addClient(t, room, api, "alice", stop)
+	bob := addClient(t, room, api, "bob", stop)
+
+	deadline := time.Now().Add(10 * time.Second)
+	wait := func(message string, ready func() bool) {
+		t.Helper()
+		for !ready() {
+			if time.Now().After(deadline) {
+				t.Fatal(message)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	wait("initial bidirectional voice", func() bool {
+		return alice.packets.Load() > 0 && bob.packets.Load() > 0
+	})
+	iceUfrag := func() string {
+		if desc := alice.pc.CurrentRemoteDescription(); desc != nil {
+			for line := range strings.SplitSeq(desc.SDP, "\r\n") {
+				if ufrag, ok := strings.CutPrefix(line, "a=ice-ufrag:"); ok {
+					return ufrag
+				}
+			}
+		}
+		return ""
+	}
+	before := iceUfrag()
+	if before == "" {
+		t.Fatal("initial ICE ufrag is missing")
+	}
+	alice.toServer(sfu.Message{Event: sfu.EventRestartICE})
+	wait("ICE restart offer with new credentials", func() bool {
+		return iceUfrag() != "" && iceUfrag() != before
+	})
+	a, b := alice.packets.Load(), bob.packets.Load()
+	wait("voice resumed in both directions", func() bool {
+		return alice.pc.ConnectionState() == pion.PeerConnectionStateConnected &&
+			alice.packets.Load() > a+5 && bob.packets.Load() > b+5
+	})
+	if room.Count() != 2 {
+		t.Fatalf("room count after ICE restart = %d", room.Count())
+	}
 }
 
 // TestRoom_TwoWayVoice:两人各推音轨、订阅对方,断言双向都收到 RTP——验证服务端在

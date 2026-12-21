@@ -13,7 +13,8 @@ import (
 	"{{.ImportPath}}internal/job"
 
 	"github.com/rushteam/beauty"
-	"github.com/rushteam/beauty/pkg/service/discover/etcdv3"
+	{{if .WithEtcd}}"{{.ImportPath}}internal/infra/registry"
+	{{end}}
 	"github.com/rushteam/beauty/pkg/service/telemetry"
 )
 
@@ -48,15 +49,6 @@ func main() {
 	slog.SetDefault(logger.New(&cfg.Log))
 	slog.Info("启动定时任务服务", "name", cfg.GetAppName(), "version", Version)
 
-	// 创建服务注册器
-	registryOption := beauty.WithRegistry(nil)
-	if cfg.Registry.Type == "etcd" {
-		registryOption = beauty.WithRegistry(etcdv3.NewRegistry(&etcdv3.Config{
-			Endpoints: cfg.Registry.Endpoints,
-			Prefix:    cfg.Registry.Config["prefix"],
-		}))
-	}
-
 	// 创建定时任务
 	cronJobs := job.NewCronJobs(cfg)
 
@@ -65,9 +57,8 @@ func main() {
 		// 定时任务服务
 		beauty.WithCrontab(cronJobs.GetOptions()...),
 		
-		// 服务注册
-		registryOption,
-		
+		{{if .WithEtcd}}beauty.WithRegistry(registry.New(cfg)),
+		{{end}}
 		// 链路追踪
 		beauty.WithComponent(telemetry.NewTracer()),
 	)

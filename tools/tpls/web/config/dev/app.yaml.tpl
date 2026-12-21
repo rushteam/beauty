@@ -22,14 +22,13 @@ redis:
   password: ""
   db: 0
 
-registry:
+{{if .WithEtcd}}registry:
   type: "etcd"
   endpoints:
     - "127.0.0.1:2379"
   config:
     prefix: "/beauty"
-    ttl: "10s"
-
+{{end}}
 middleware:
   auth:
     enabled: false

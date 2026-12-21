@@ -13,6 +13,8 @@ import (
 	useruc "{{.ImportPath}}internal/application/user"
 	"{{.ImportPath}}internal/infra/config"
 	"{{.ImportPath}}internal/infra/persistence/memory"
+	{{if .WithEtcd}}"{{.ImportPath}}internal/infra/registry"
+	{{end}}
 )
 
 // New 装配依赖并返回 beauty 应用。
@@ -34,5 +36,7 @@ func New(cfg *config.Config) *beauty.App {
 			webserver.WithServiceName(cfg.App),
 		)),
 		beauty.WithComponent(telemetry.NewTracer()),
+		{{if .WithEtcd}}beauty.WithRegistry(registry.New(cfg)),
+		{{end}}
 	)
 }

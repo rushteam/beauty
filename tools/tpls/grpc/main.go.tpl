@@ -15,7 +15,8 @@ import (
 	"{{.ImportPath}}internal/infra/middleware"
 
 	"github.com/rushteam/beauty"
-	"github.com/rushteam/beauty/pkg/service/discover/etcdv3"
+	{{if .WithEtcd}}"{{.ImportPath}}internal/infra/registry"
+	{{end}}
 	"github.com/rushteam/beauty/pkg/service/grpcserver"
 	"github.com/rushteam/beauty/pkg/service/telemetry"
 	"go.opentelemetry.io/otel/exporters/stdout/stdoutmetric"
@@ -54,16 +55,6 @@ func main() {
 	slog.SetDefault(logger.New(&cfg.Log))
 	slog.Info("启动gRPC服务", "name", cfg.GetAppName(), "version", Version)
 
-	// 创建服务注册器
-	registryOption := beauty.WithRegistry(nil)
-	if cfg.Registry.Type == "etcd" {
-		registryOption = beauty.WithRegistry(etcdv3.NewRegistry(&etcdv3.Config{
-			Endpoints: cfg.Registry.Endpoints,
-			Prefix:    cfg.Registry.Config["prefix"],
-			TTL:       10,
-		}))
-	}
-
 	// 创建中间件
 	middlewares := middleware.New(cfg)
 
@@ -86,9 +77,8 @@ func main() {
 			}, middlewares.GetGrpcServerOptions()...)...,
 		)),
 		
-		// 服务注册
-		registryOption,
-		
+		{{if .WithEtcd}}beauty.WithRegistry(registry.New(cfg)),
+		{{end}}
 		// 链路追踪
 		beauty.WithComponent(telemetry.NewTracer()),
 		

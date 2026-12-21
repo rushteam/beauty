@@ -78,6 +78,10 @@ func main() {
 						Usage: "包含Docker配置(Dockerfile + docker-compose)",
 					},
 					&cli.BoolFlag{
+						Name:  "with-etcd",
+						Usage: "创建项目时接入 etcd 服务注册",
+					},
+					&cli.BoolFlag{
 						Name:  "with-k8s",
 						Usage: "包含Kubernetes部署清单",
 					},

@@ -10,6 +10,7 @@ type Project struct {
 	Web         string
 	Template    string
 	WithDocker  bool
+	WithEtcd    bool
 	WithK8s     bool
 	WithCI      bool
 	WithHigress bool

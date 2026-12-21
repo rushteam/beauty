@@ -8,18 +8,20 @@ services:
 {{end}}{{if .EnableGrpc}}      - "9090:9090"
 {{end}}{{end}}    environment:
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318
-    depends_on:
-      - etcd
+{{if .WithEtcd}}      - BEAUTY_ETCD_ENDPOINT=etcd:2379
+{{end}}    depends_on:
       - jaeger
+{{if .WithEtcd}}      - etcd
 
   etcd:
     image: quay.io/coreos/etcd:v3.5.17
     command:
       - etcd
-      - --advertise-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd:2379
       - --listen-client-urls=http://0.0.0.0:2379
     ports:
       - "2379:2379"
+{{end}}
 
   jaeger:
     image: jaegertracing/all-in-one:1.62.0

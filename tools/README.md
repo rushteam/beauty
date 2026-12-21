@@ -120,6 +120,9 @@ go run main.go
 # 包含 Docker / K8s / CI 配置
 ./beauty new my-service --with-docker --with-k8s --with-ci
 
+# 需要 etcd 服务注册时，在生成时启用
+./beauty new my-service --web --with-etcd
+
 # 预览将生成的文件（不写盘）
 ./beauty new my-service --dry-run
 
@@ -134,7 +137,8 @@ go run main.go
 | `-t, --template` | 模板类型：`unified`(默认) / `web-service` / `grpc-service` / `cron-service` |
 | `-m, --module` | Go 模块路径（默认用项目名） |
 | `--web` / `--grpc` / `--cron` | 在 `unified` 下选择启用的服务类型 |
-| `--with-docker` | 生成 Dockerfile + docker-compose（应用 + etcd + jaeger） |
+| `--with-docker` | 生成 Dockerfile 和 Docker Compose，包含应用与 Jaeger |
+| `--with-etcd` | 创建项目时接入 etcd 服务注册，默认省略。配合 `--with-docker` 时，Compose 一并生成 etcd |
 | `--with-k8s` | 生成 `deploy/k8s/` 部署清单 |
 | `--with-ci` | 生成 GitHub Actions + golangci-lint 配置 |
 | `--dry-run` | 仅预览将生成的文件 |
@@ -408,7 +412,7 @@ redis:
   password: ""
   db: 0
 
-# 服务注册配置
+# 服务注册配置（生成项目时使用 --with-etcd）
 registry:
   type: "etcd"
   endpoints: ["localhost:2379"]
@@ -746,7 +750,7 @@ cat config/dev/app.yaml
 #### ✨ 新功能
 - **`--module`** - 指定 Go 模块路径（如 `github.com/org/svc`），不再以项目名为模块名
 - **`--dry-run`** - 仅预览将生成的文件，不写盘
-- **`--with-docker`** - 多阶段 `Dockerfile` + `.dockerignore` + `docker-compose.yml`（应用 + etcd + jaeger）
+- **`--with-docker`** - 多阶段 `Dockerfile` + `.dockerignore` + `docker-compose.yml`（应用 + Jaeger，可加 `--with-etcd` 生成 etcd）
 - **`--with-k8s`** - `deploy/k8s/` 部署清单（Deployment/Service）
 - **`--with-ci`** - GitHub Actions 工作流 + `.golangci.yml`
 - **生成即格式化** - 所有 `.go` 文件经 `go/format` 规范化

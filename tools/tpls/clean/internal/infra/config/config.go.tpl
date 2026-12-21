@@ -18,6 +18,12 @@ type Config struct {
 		Level  string `yaml:"level"`
 		Format string `yaml:"format"`
 	} `yaml:"log"`
+	{{if .WithEtcd}}Registry struct {
+		Type      string            `yaml:"type"`
+		Endpoints []string          `yaml:"endpoints"`
+		Config    map[string]string `yaml:"config"`
+	} `yaml:"registry"`
+	{{end}}
 }
 
 // Load 从 YAML 文件加载配置

@@ -17,7 +17,8 @@ import (
 	{{end}}	{{if .EnableCron}}"{{.ImportPath}}internal/endpoint/job"
 	{{end}}
 	"github.com/rushteam/beauty"
-	"github.com/rushteam/beauty/pkg/service/discover/etcdv3"
+	{{if .WithEtcd}}"{{.ImportPath}}internal/infra/registry"
+	{{end}}
 	"github.com/rushteam/beauty/pkg/service/telemetry"
 	"go.opentelemetry.io/otel/exporters/stdout/stdoutmetric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -57,16 +58,6 @@ func main() {
 	slog.SetDefault(logger.New(&cfg.Log))
 	slog.Info("启动服务", "name", cfg.GetAppName(), "version", Version)
 
-	// 创建服务注册器
-	var registryOption beauty.Option
-	if cfg.Registry.Type == "etcd" {
-		registryOption = beauty.WithRegistry(etcdv3.NewRegistry(&etcdv3.Config{
-			Endpoints: cfg.Registry.Endpoints,
-			Prefix:    cfg.Registry.Config["prefix"],
-			TTL:       10,
-		}))
-	}
-
 	// 创建应用选项
 	var options []beauty.Option
 
@@ -95,10 +86,9 @@ func main() {
 	options = append(options, beauty.WithCrontab(cronJobs.GetOptions()...))
 	{{end}}
 
-	// 服务注册
-	if registryOption != nil {
-		options = append(options, registryOption)
-	}
+	{{if .WithEtcd}}
+	options = append(options, beauty.WithRegistry(registry.New(cfg)))
+	{{end}}
 
 	// 链路追踪
 	options = append(options, beauty.WithComponent(telemetry.NewTracer()))

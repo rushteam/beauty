@@ -36,6 +36,7 @@ func Action(ctx context.Context, c *cli.Command) error {
 	module := c.String("module")
 	projectPath := c.String("path")
 	withDocker := c.Bool("with-docker")
+	withEtcd := c.Bool("with-etcd")
 	withK8s := c.Bool("with-k8s")
 	withCI := c.Bool("with-ci")
 	withHigress := c.Bool("with-higress")
@@ -86,6 +87,9 @@ func Action(ctx context.Context, c *cli.Command) error {
 	if _, err := os.Stat(entity.Config.Path); !os.IsNotExist(err) {
 		dirExists = true
 	}
+	if dirExists && withEtcd {
+		return errors.New("--with-etcd 用于创建新项目，现有项目请在应用入口接入 etcd")
+	}
 
 	// 处理服务类型选择
 	if template == "unified" {
@@ -133,6 +137,7 @@ func Action(ctx context.Context, c *cli.Command) error {
 	}
 	entity.Config.Template = template
 	entity.Config.WithDocker = withDocker
+	entity.Config.WithEtcd = withEtcd
 	entity.Config.WithK8s = withK8s
 	entity.Config.WithCI = withCI
 	entity.Config.WithHigress = withHigress
@@ -213,7 +218,7 @@ func Action(ctx context.Context, c *cli.Command) error {
 	fmt.Println("  go run main.go")
 
 	if withDocker {
-		fmt.Println("  docker compose up -d        # 启动应用及本地依赖(etcd/jaeger)")
+		fmt.Println("  docker compose up -d        # 启动应用及本地依赖")
 	}
 
 	if withHigress {
@@ -872,7 +877,7 @@ func renderTemplateFile(name string, tplData []byte, conf *entity.Project, outpu
 	return nil
 }
 
-// renderAddons 根据 --with-docker / --with-k8s / --with-ci 渲染可选附加组件。
+// renderAddons 渲染选中的附加组件。
 // 附加组件不会覆盖项目中已存在的同名文件。
 func renderAddons(conf *entity.Project, verbose bool) error {
 	addons := []struct {
@@ -881,6 +886,7 @@ func renderAddons(conf *entity.Project, verbose bool) error {
 		label   string
 	}{
 		{conf.WithDocker, "docker", "Docker"},
+		{conf.WithEtcd, "etcd", "etcd"},
 		{conf.WithK8s, "k8s", "Kubernetes"},
 		{conf.WithCI, "ci", "CI"},
 		{conf.WithHigress, "higress", "Higress"},

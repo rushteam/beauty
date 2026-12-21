@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 
 	apperrors "github.com/rushteam/beauty/pkg/api/errors"
+	"github.com/rushteam/beauty/pkg/api/errors/grpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -51,7 +52,7 @@ func UnaryServerInterceptor(opts ...Option) grpc.UnaryServerInterceptor {
 		resp, err = handler(ctx, req)
 		if err != nil {
 			if s, ok := apperrors.FromError(err); ok {
-				err = apperrors.ToGRPC(s)
+				err = grpcerrors.ToGRPC(s)
 			}
 		}
 		return resp, err
@@ -71,7 +72,7 @@ func StreamServerInterceptor(opts ...Option) grpc.StreamServerInterceptor {
 		err = handler(srv, ss)
 		if err != nil {
 			if s, ok := apperrors.FromError(err); ok {
-				err = apperrors.ToGRPC(s)
+				err = grpcerrors.ToGRPC(s)
 			}
 		}
 		return err

@@ -1,24 +1,26 @@
-package errors
+// Package grpcerrors 适配业务错误与 gRPC status。
+package grpcerrors
 
 import (
 	"context"
 
+	"github.com/rushteam/beauty/pkg/api/errors"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 )
 
 // ToGRPC 将 *Status 转换为 gRPC status error，供 gRPC handler 直接返回。
-func ToGRPC(s *Status) error {
+func ToGRPC(s *errors.Status) error {
 	if s == nil {
 		return nil
 	}
-	return grpcstatus.Error(codes.Code(s.code.GRPCCode()), s.message)
+	return grpcstatus.Error(codes.Code(s.Code().GRPCCode()), s.Message())
 }
 
 // FromGRPCError 尝试将 gRPC status error 还原为 *Status。
 // 若输入不是 gRPC status error，返回 (nil, false)。
-func FromGRPCError(err error) (*Status, bool) {
+func FromGRPCError(err error) (*errors.Status, bool) {
 	if err == nil {
 		return nil, false
 	}
@@ -26,7 +28,7 @@ func FromGRPCError(err error) (*Status, bool) {
 	if !ok {
 		return nil, false
 	}
-	return New(grpcCodeToFramework(st.Code()), st.Message()), true
+	return errors.New(errors.CodeFromGRPC(uint32(st.Code())), st.Message()), true
 }
 
 // GRPCUnaryServerInterceptor 将 handler 返回的 *Status 自动转换为 gRPC status error。
@@ -34,7 +36,7 @@ func FromGRPCError(err error) (*Status, bool) {
 func GRPCUnaryServerInterceptor(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	resp, err := handler(ctx, req)
 	if err != nil {
-		if s, ok := FromError(err); ok {
+		if s, ok := errors.FromError(err); ok {
 			return resp, ToGRPC(s)
 		}
 	}
@@ -45,42 +47,9 @@ func GRPCUnaryServerInterceptor(ctx context.Context, req any, _ *grpc.UnaryServe
 func GRPCStreamServerInterceptor(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 	err := handler(srv, ss)
 	if err != nil {
-		if s, ok := FromError(err); ok {
+		if s, ok := errors.FromError(err); ok {
 			return ToGRPC(s)
 		}
 	}
 	return err
-}
-
-// grpcCodeToFramework 将 gRPC code 反查为框架 Code。
-func grpcCodeToFramework(c codes.Code) Code {
-	for code, meta := range registry {
-		if meta.grpcCode == uint32(c) {
-			return code
-		}
-	}
-	switch c {
-	case codes.InvalidArgument:
-		return CodeInvalidArgument
-	case codes.NotFound:
-		return CodeNotFound
-	case codes.AlreadyExists:
-		return CodeConflict
-	case codes.PermissionDenied:
-		return CodeForbidden
-	case codes.Unauthenticated:
-		return CodeUnauthenticated
-	case codes.ResourceExhausted:
-		return CodeTooManyRequests
-	case codes.Unimplemented:
-		return CodeUnimplemented
-	case codes.Unavailable:
-		return CodeUnavailable
-	case codes.DeadlineExceeded:
-		return CodeDeadline
-	case codes.FailedPrecondition:
-		return CodeFailedPrecondition
-	default:
-		return CodeInternal
-	}
 }

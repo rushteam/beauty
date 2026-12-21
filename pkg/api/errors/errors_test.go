@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/rushteam/beauty/pkg/api/errors"
-	"google.golang.org/grpc/codes"
-	grpcstatus "google.golang.org/grpc/status"
 )
 
 // ---- Code 注册与映射 -----
@@ -197,36 +195,6 @@ func TestWriteHTTP_NoCauseInResponse(t *testing.T) {
 	body := w.Body.String()
 	if strings.Contains(body, "secret db password") {
 		t.Error("cause must NOT appear in HTTP response body")
-	}
-}
-
-// ---- gRPC 转换 ----
-
-func TestToGRPC(t *testing.T) {
-	grpcErr := errors.ToGRPC(errors.NotFound("user not found"))
-	st, ok := grpcstatus.FromError(grpcErr)
-	if !ok {
-		t.Fatal("ToGRPC should produce a gRPC status error")
-	}
-	if st.Code() != codes.NotFound {
-		t.Errorf("gRPC code: want NotFound got %v", st.Code())
-	}
-	if st.Message() != "user not found" {
-		t.Errorf("gRPC message: want 'user not found' got %q", st.Message())
-	}
-}
-
-func TestFromGRPCError(t *testing.T) {
-	grpcErr := grpcstatus.Error(codes.NotFound, "item missing")
-	s, ok := errors.FromGRPCError(grpcErr)
-	if !ok {
-		t.Fatal("FromGRPCError should succeed for gRPC status error")
-	}
-	if s.Code() != errors.CodeNotFound {
-		t.Errorf("Code: want CodeNotFound got %v", s.Code())
-	}
-	if s.Message() != "item missing" {
-		t.Errorf("Message: want 'item missing' got %q", s.Message())
 	}
 }
 

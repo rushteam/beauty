@@ -3,6 +3,7 @@ package middleware
 import (
 	"github.com/rushteam/beauty/pkg/middleware/auth"
 	"github.com/rushteam/beauty/pkg/middleware/circuitbreaker"
+	"github.com/rushteam/beauty/pkg/middleware/circuitbreaker/grpc"
 	"github.com/rushteam/beauty/pkg/middleware/ratelimit"
 	"github.com/rushteam/beauty/pkg/middleware/timeout"
 	"github.com/rushteam/beauty/pkg/service/grpcserver"
@@ -63,7 +64,7 @@ func (m *Middleware) GetGrpcServerOptions() []grpcserver.Option {
 			Interval:    m.cfg.Middleware.CircuitBreaker.Interval,
 			Timeout:     m.cfg.Middleware.CircuitBreaker.Timeout,
 		})
-		interceptors = append(interceptors, circuitbreaker.UnaryServerInterceptor(circuitBreaker))
+		interceptors = append(interceptors, grpccircuitbreaker.UnaryServerInterceptor(circuitBreaker))
 	}
 
 	if len(interceptors) == 0 {

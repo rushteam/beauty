@@ -60,16 +60,17 @@ Content-Type: application/json
 
 ```go
 import (
-    apperrors "github.com/rushteam/beauty/pkg/api/errors"
+    "github.com/rushteam/beauty"
+    "github.com/rushteam/beauty/pkg/api/errors/grpc"
     "github.com/rushteam/beauty/pkg/service/grpcserver"
 )
 
 beauty.WithService(grpcserver.New(":9090", register,
     grpcserver.WithGrpcServerUnaryInterceptor(
-        apperrors.GRPCUnaryServerInterceptor,
+        grpcerrors.GRPCUnaryServerInterceptor,
     ),
     grpcserver.WithGrpcServerStreamInterceptor(
-        apperrors.GRPCStreamServerInterceptor,
+        grpcerrors.GRPCStreamServerInterceptor,
     ),
 ))
 ```
@@ -247,8 +248,8 @@ if errors.Is(err, notFoundSentinel) {
     // err 是 NotFound 类型
 }
 
-// 从 gRPC 错误还原
-if s, ok := apperrors.FromGRPCError(grpcErr); ok {
+// 从 gRPC 错误还原，需导入 github.com/rushteam/beauty/pkg/api/errors/grpc
+if s, ok := grpcerrors.FromGRPCError(grpcErr); ok {
     // s.Code() 是框架 Code
 }
 ```

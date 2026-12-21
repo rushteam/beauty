@@ -10,6 +10,7 @@ import (
 	"github.com/rushteam/beauty"
 	"github.com/rushteam/beauty/pkg/middleware/auth"
 	"github.com/rushteam/beauty/pkg/middleware/circuitbreaker"
+	"github.com/rushteam/beauty/pkg/middleware/circuitbreaker/grpc"
 	"github.com/rushteam/beauty/pkg/middleware/ratelimit"
 	"github.com/rushteam/beauty/pkg/middleware/timeout"
 	"github.com/rushteam/beauty/pkg/service/grpcserver"
@@ -224,16 +225,16 @@ func main() {
 			grpcserver.WithServiceName("grpc-server"),
 			// 拦截器执行顺序：
 			grpcserver.WithGrpcServerUnaryInterceptor(
-				auth.UnaryServerInterceptor(authMiddleware),           // 1. 认证拦截器
-				ratelimit.UnaryServerInterceptor(rateLimitMiddleware), // 2. 限流拦截器
-				timeout.UnaryServerInterceptor(timeoutController),     // 3. 超时控制拦截器
-				circuitbreaker.UnaryServerInterceptor(circuitBreaker), // 4. 熔断器拦截器
+				auth.UnaryServerInterceptor(authMiddleware),               // 1. 认证拦截器
+				ratelimit.UnaryServerInterceptor(rateLimitMiddleware),     // 2. 限流拦截器
+				timeout.UnaryServerInterceptor(timeoutController),         // 3. 超时控制拦截器
+				grpccircuitbreaker.UnaryServerInterceptor(circuitBreaker), // 4. 熔断器拦截器
 			),
 			grpcserver.WithGrpcServerStreamInterceptor(
 				auth.StreamServerInterceptor(authMiddleware),
 				ratelimit.StreamServerInterceptor(rateLimitMiddleware),
 				timeout.StreamServerInterceptor(timeoutController),
-				circuitbreaker.StreamServerInterceptor(circuitBreaker),
+				grpccircuitbreaker.StreamServerInterceptor(circuitBreaker),
 			),
 		)),
 	)

@@ -15,6 +15,7 @@
 
 ### Changed
 
+- **gRPC 适配包（不兼容变更）**：熔断的 gRPC 拦截器与错误辅助函数移到 `pkg/middleware/circuitbreaker/grpc`（`grpccircuitbreaker`），统一错误的 gRPC 转换与拦截器移到 `pkg/api/errors/grpc`（`grpcerrors`）。函数名和参数照旧，调用方需更新 import 和包前缀。HTTP 调用方式保持不变。
 - **遥测 API（不兼容变更）**：用 `beautyotel.WithTrace` 和 `beautyotel.WithMetric` 替换 `beauty.WithTrace` 和 `beauty.WithMetric`，也可以通过 `beauty.WithComponent` 直接接入遥测组件。在应用入口创建 OTLP 或 stdout exporter，通过 `telemetry.WithTraceExporter` 注入 trace exporter，或先用 `sdkmetric.NewPeriodicReader` 包装指标 exporter 再交给 `telemetry.WithMetricReader`。运行时指标仍由 `NewMetricComponent` 默认开启。`telemetry.NewTracer` 和 `telemetry.NewMetric` 保留为兼容入口。
 - **gRPC API（不兼容变更）**：用 `beauty.WithService(grpcserver.New(addr, register, opts...))` 替换 `beauty.WithGrpcServer(addr, register, opts...)`。这样仅导入 `beauty` 的应用按需选择 gRPC。
 

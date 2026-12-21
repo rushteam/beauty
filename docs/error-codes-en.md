@@ -60,16 +60,17 @@ To explicitly mount the gRPC error conversion interceptor (without going through
 
 ```go
 import (
-    apperrors "github.com/rushteam/beauty/pkg/api/errors"
+    "github.com/rushteam/beauty"
+    "github.com/rushteam/beauty/pkg/api/errors/grpc"
     "github.com/rushteam/beauty/pkg/service/grpcserver"
 )
 
 beauty.WithService(grpcserver.New(":9090", register,
     grpcserver.WithGrpcServerUnaryInterceptor(
-        apperrors.GRPCUnaryServerInterceptor,
+        grpcerrors.GRPCUnaryServerInterceptor,
     ),
     grpcserver.WithGrpcServerStreamInterceptor(
-        apperrors.GRPCStreamServerInterceptor,
+        grpcerrors.GRPCStreamServerInterceptor,
     ),
 ))
 ```
@@ -247,8 +248,8 @@ if errors.Is(err, notFoundSentinel) {
     // err is a NotFound type
 }
 
-// Restore from gRPC error
-if s, ok := apperrors.FromGRPCError(grpcErr); ok {
+// Restore from a gRPC error with github.com/rushteam/beauty/pkg/api/errors/grpc
+if s, ok := grpcerrors.FromGRPCError(grpcErr); ok {
     // s.Code() is the framework Code
 }
 ```

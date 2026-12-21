@@ -9,7 +9,8 @@ import (
 	"github.com/rushteam/beauty/pkg/middleware/timeout"
 	{{end}}"{{.ImportPath}}internal/config"
 	{{if .EnableWeb}}"github.com/rushteam/beauty/pkg/service/webserver"
-	{{end}}{{if .EnableGrpc}}"github.com/rushteam/beauty/pkg/service/grpcserver"
+	{{end}}{{if .EnableGrpc}}"github.com/rushteam/beauty/pkg/middleware/circuitbreaker/grpc"
+	"github.com/rushteam/beauty/pkg/service/grpcserver"
 	"google.golang.org/grpc"
 	{{end}}
 )
@@ -120,7 +121,7 @@ func (m *Middleware) GetGrpcServerOptions() []grpcserver.Option {
 			Interval:    m.cfg.Middleware.CircuitBreaker.Interval,
 			Timeout:     m.cfg.Middleware.CircuitBreaker.Timeout,
 		})
-		interceptors = append(interceptors, circuitbreaker.UnaryServerInterceptor(circuitBreaker))
+		interceptors = append(interceptors, grpccircuitbreaker.UnaryServerInterceptor(circuitBreaker))
 	}
 
 	if len(interceptors) == 0 {

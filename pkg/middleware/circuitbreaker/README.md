@@ -120,7 +120,10 @@ app := beauty.New(
 ### 客户端中间件
 
 ```go
-import "net/http"
+import (
+    "errors"
+    "net/http"
+)
 
 // 创建带熔断器的 HTTP 客户端
 client := &http.Client{
@@ -128,7 +131,7 @@ client := &http.Client{
 }
 
 resp, err := client.Get("http://api.example.com/data")
-if circuitbreaker.IsCircuitBreakerError(err) {
+if errors.Is(err, circuitbreaker.ErrCircuitBreakerOpen) || errors.Is(err, circuitbreaker.ErrTooManyRequests) {
     log.Println("请求被熔断器拒绝")
 }
 ```
@@ -138,27 +141,29 @@ if circuitbreaker.IsCircuitBreakerError(err) {
 ### 服务端拦截器
 
 ```go
-// 方式1：使用框架提供的便捷方法
-app := beauty.New(
-    beauty.WithGrpcServerCircuitBreaker(":9090", grpcHandler, cb),
+import (
+    "github.com/rushteam/beauty/pkg/middleware/circuitbreaker/grpc"
+    "github.com/rushteam/beauty/pkg/service/grpcserver"
 )
 
-// 方式2：手动添加拦截器
-import "github.com/rushteam/beauty/pkg/service/grpcserver"
-
 server := grpcserver.New(":9090", grpcHandler,
-    grpcserver.WithCircuitBreaker(cb),
+    grpcserver.WithGrpcServerUnaryInterceptor(grpccircuitbreaker.UnaryServerInterceptor(cb)),
+    grpcserver.WithGrpcServerStreamInterceptor(grpccircuitbreaker.StreamServerInterceptor(cb)),
 )
 ```
 
 ### 客户端拦截器
 
 ```go
-import "google.golang.org/grpc"
+import (
+    "github.com/rushteam/beauty/pkg/middleware/circuitbreaker/grpc"
+    "google.golang.org/grpc"
+)
 
-conn, err := grpc.Dial("localhost:9090",
-    grpc.WithUnaryInterceptor(circuitbreaker.UnaryClientInterceptor(cb)),
-    grpc.WithStreamInterceptor(circuitbreaker.StreamClientInterceptor(cb)),
+conn, err := grpc.NewClient("localhost:9090",
+    grpc.WithTransportCredentials(creds),
+    grpc.WithUnaryInterceptor(grpccircuitbreaker.UnaryClientInterceptor(cb)),
+    grpc.WithStreamInterceptor(grpccircuitbreaker.StreamClientInterceptor(cb)),
 )
 ```
 

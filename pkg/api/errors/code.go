@@ -46,6 +46,16 @@ func (c Code) GRPCCode() uint32 {
 	return 13 // codes.Internal
 }
 
+// CodeFromGRPC 根据 gRPC 状态码查找已注册的业务码，未注册时返回 CodeInternal。
+func CodeFromGRPC(grpcCode uint32) Code {
+	for code, meta := range registry {
+		if meta.grpcCode == grpcCode {
+			return code
+		}
+	}
+	return CodeInternal
+}
+
 // DefaultMessage 返回该 Code 的默认错误信息。
 func (c Code) DefaultMessage() string {
 	if m, ok := registry[c]; ok {

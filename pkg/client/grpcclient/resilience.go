@@ -3,6 +3,7 @@ package grpcclient
 import (
 	mwcache "github.com/rushteam/beauty/pkg/middleware/cache"
 	mwcb "github.com/rushteam/beauty/pkg/middleware/circuitbreaker"
+	"github.com/rushteam/beauty/pkg/middleware/circuitbreaker/grpc"
 	"google.golang.org/grpc"
 )
 
@@ -17,7 +18,7 @@ import (
 // gRPC 的**重试**默认已通过 service config 开启(见 DefaultRetryPolicy),无需额外接线。
 // 需要注入其它一元拦截器时用 WithGRPCDialOptions(grpc.WithChainUnaryInterceptor(...))。
 func WithCircuitBreakerInterceptor(cb *mwcb.CircuitBreaker) DialOption {
-	return WithGRPCDialOptions(grpc.WithChainUnaryInterceptor(mwcb.UnaryClientInterceptor(cb)))
+	return WithGRPCDialOptions(grpc.WithChainUnaryInterceptor(grpccircuitbreaker.UnaryClientInterceptor(cb)))
 }
 
 // WithCacheInterceptor 接入 gRPC 响应缓存(pkg/middleware/cache):

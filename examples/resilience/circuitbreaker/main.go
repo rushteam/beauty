@@ -11,6 +11,7 @@ import (
 
 	"github.com/rushteam/beauty"
 	"github.com/rushteam/beauty/pkg/middleware/circuitbreaker"
+	"github.com/rushteam/beauty/pkg/middleware/circuitbreaker/grpc"
 	"github.com/rushteam/beauty/pkg/service/grpcserver"
 	"github.com/rushteam/beauty/pkg/service/logger"
 	"github.com/rushteam/beauty/pkg/service/webserver"
@@ -120,8 +121,8 @@ func main() {
 			// 这里可以注册 gRPC 服务
 		},
 			grpcserver.WithServiceName("grpc-server"),
-			grpcserver.WithGrpcServerUnaryInterceptor(circuitbreaker.UnaryServerInterceptor(cb)),
-			grpcserver.WithGrpcServerStreamInterceptor(circuitbreaker.StreamServerInterceptor(cb)),
+			grpcserver.WithGrpcServerUnaryInterceptor(grpccircuitbreaker.UnaryServerInterceptor(cb)),
+			grpcserver.WithGrpcServerStreamInterceptor(grpccircuitbreaker.StreamServerInterceptor(cb)),
 		)),
 	)
 

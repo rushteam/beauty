@@ -10,6 +10,7 @@ import (
 
 // GradeOutcome 按终态 RunOutcome 评级:
 //   - Error / Cancelled → Failed;
+//   - VerifyLoop 耗尽轮次仍未通过 → Failed,返工后通过 → Reworked;
 //   - Done 且历史里有工具报错(工具结果以 "error:" 开头)→ Reworked;
 //   - Done 且无工具报错 → Clean;
 //   - Paused / Running 尚未结束,ok=false。
@@ -18,6 +19,14 @@ import (
 func GradeOutcome(o agent.RunOutcome) (g Grade, ok bool) {
 	switch o.Status {
 	case agent.StatusDone:
+		if v := o.Verification; v != nil {
+			if !v.Passed {
+				return Failed, true
+			}
+			if v.Round > 1 {
+				return Reworked, true
+			}
+		}
 		for _, m := range o.Messages {
 			if m.Role == llm.Tool && isToolError(m.Content) {
 				return Reworked, true
@@ -50,6 +59,10 @@ func (t *Tracker) Observe(ev agent.Event, err error) {
 		return
 	}
 	switch ev.Type {
+	case agent.EventVerification:
+		if v := ev.Verification; v != nil && !v.Passed && !v.Exhausted {
+			t.reworks++
+		}
 	case agent.EventToolResult:
 		if isToolError(ev.Result) {
 			t.reworks++
@@ -64,6 +77,10 @@ func (t *Tracker) Observe(ev agent.Event, err error) {
 		t.failed = true
 	case agent.EventFinal:
 		t.done = true
+		if v := ev.Verification; v != nil {
+			t.failed = t.failed || !v.Passed
+			t.reworks = max(t.reworks, v.Round-1)
+		}
 	}
 }
 

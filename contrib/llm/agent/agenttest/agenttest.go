@@ -148,6 +148,7 @@ func (c *ScriptedClient) Stream(ctx context.Context, req llm.Request) iter.Seq2[
 			Delta:     resp.Content,
 			ToolCalls: resp.ToolCalls,
 			Thinking:  resp.Thinking,
+			Usage:     &resp.Usage,
 		}, nil)
 	}
 }

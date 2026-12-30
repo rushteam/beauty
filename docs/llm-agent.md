@@ -7,6 +7,16 @@ Agent 和 LLM 全部在 `contrib/`，核心模块不包含它们，`go build ./.
 prompt、模型、温度、成本、选哪些工具和护栏留给调用方。本篇只画机制和数据流。
 包级 API 见 [contrib/llm README](../contrib/llm/README.md)。
 
+## 先选执行方式
+
+| 任务 | 建议入口 | 谁决定下一步 |
+|---|---|---|
+| 摘要、结构化抽取、单次检索问答 | `llm.Client` | 调用方 |
+| 已知步骤、分类转派、审批、并发检查 | `Chain`、`Router`、`Parallel`、`workflow` | 代码定义路径和关口 |
+| 工具探索、动态拆分子任务 | `Runner`、`Orchestrator` | 模型或规划函数在允许范围内选择 |
+
+用 [离线评测](../contrib/llm/agent/eval/suite_test.go) 比较同一批任务的成功率、返工、工具选择、用量和耗时，再决定是否增加步骤。[工作流示例](../contrib/llm/agent/example_test.go) 可独立运行。
+
 ## 数据流
 
 请求自上而下进入 Agent，模型与工具的结果再沿原路返回。
@@ -102,10 +112,12 @@ Agent 运行时  llm/agent（循环、编排、技能、会话、审批）
 | 原语 | 行为 |
 |---|---|
 | `Chain` | 上一步终态文本作为下一步输入；任一步暂停则整链暂停 |
+| `Router` | 按请求选择注册分支，可配置未知分类的回退目标 |
+| `Orchestrator` | 每次生成子任务，按 worker 名分派、限制并发、按计划顺序合并 |
 | `Team` | 成员在文本里写 `HANDOFF: <名> <输入>` 移交；有次数上限和打转检测 |
 | `Parallel` | 不同 Agent 并发跑同一请求，再用 Combiner 合并 |
-| `BestOfN` | 同一 Agent 跑 N 次，用 Selector 选一个（默认取最长） |
-| `VerifyLoop` | 跑完后校验，不通过就带反馈重跑 |
+| `BestOfN` | 同一 Agent 跑 N 次，默认取最长，可用 VoteSelector 要求投票共识 |
+| `VerifyLoop` | 逐轮反馈和校验，Strict 模式耗尽后报错，默认返回末稿并标记验收结果 |
 | `GroupChat` | 每轮选一个发言者并广播历史；默认轮询，选择和终止可换成自己的函数 |
 | `workflow` | Agent / LLM / 条件 / 变换节点，直连、条件边、扇出扇入，带检查点 |
 
@@ -139,7 +151,8 @@ Agent 运行时  llm/agent（循环、编排、技能、会话、审批）
 
 - 向量库只有内存实现。接 pgvector / Qdrant 时实现 `vector.Store`。
 - `AgentAsTool` 暂停后续跑的回调在进程内存里，不进 `RunStore`。父进程重启后，子 run 的 Continue 接不回去。
-- 评估是 `EvaluatorMiddleware` 的一个回调，没有内置评测集。
+- `eval.Suite` 提供离线对照，业务用例与验收标准由调用方提供。回调内部的模型用量通过 `llm.Metered` 记录。
+- `Router`、`Orchestrator` 的暂停映射仅在原实例中保留，续跑直接使用各分支返回的审批 ID。
 - 群聊发言人默认轮询。要让模型选下一个发言者，实现 `GroupChatManager.SelectNextAgent`。
 - 图片生成、编辑、语音只在 OpenAI provider 上。Gemini / Anthropic / Bedrock 覆盖对话、流式和工具调用（及部分 embedding）。
 

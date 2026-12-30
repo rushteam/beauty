@@ -327,3 +327,91 @@ func ExampleRunner_approval() {
 	fmt.Println(out.Status)
 	// Output: done
 }
+
+// ExampleChain 展示固定流程。第二步只消费第一步的终态文本。
+func ExampleChain() {
+	chain := &agent.Chain{Steps: []agent.ChainStep{
+		{Name: "摘要", Agent: &agent.Runner{Client: exConst{content: "周五发布"}}},
+		{Name: "翻译", System: "译成英文", Agent: &agent.Runner{Client: exConst{content: "Release on Friday."}}},
+	}}
+	req := llm.Request{Messages: []llm.Message{{Role: llm.User, Content: "本次版本计划于周五发布。"}}}
+	out := agent.CollectOutcome(chain.Run(context.Background(), req))
+	fmt.Println(out.Response.Content)
+	// Output: Release on Friday.
+}
+
+// ExampleRouter 通过规则分类。Route 也可以使用模型的结构化输出。
+func ExampleRouter() {
+	router := &agent.Router{
+		Route: func(_ context.Context, req llm.Request) (string, error) {
+			if len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content, "订单") {
+				return "order", nil
+			}
+			return "faq", nil
+		},
+		Routes:   map[string]agent.Agent{"order": &agent.Runner{Client: exConst{content: "请提供订单号"}}},
+		Fallback: &agent.Runner{Client: exConst{content: "常见问题"}},
+	}
+	req := llm.Request{Messages: []llm.Message{{Role: llm.User, Content: "订单发货了吗"}}}
+	out := agent.CollectOutcome(router.Run(context.Background(), req))
+	fmt.Println(out.Response.Content)
+	// Output: 请提供订单号
+}
+
+// ExampleParallel 对同一请求做两种独立检查。
+func ExampleParallel() {
+	p := &agent.Parallel{Agents: []agent.Agent{
+		&agent.Runner{Name: "格式", Client: exConst{content: "格式通过"}},
+		&agent.Runner{Name: "引用", Client: exConst{content: "引用缺失"}},
+	}}
+	out := agent.CollectOutcome(p.Run(context.Background(), llm.Request{Messages: []llm.Message{{Role: llm.User, Content: "检查草稿"}}}))
+	fmt.Println(out.Response.Content)
+	// Output:
+	// 格式通过
+	//
+	// 引用缺失
+}
+
+// ExampleVoteSelector 只接受至少两票的一致分类。
+func ExampleVoteSelector() {
+	a := &agent.Runner{Client: &exPool{outs: []string{"订单", "咨询其他问题", "订单"}}}
+	b := &agent.BestOfN{Agent: a, N: 3, Select: agent.VoteSelector(2, nil)}
+	out := agent.CollectOutcome(b.Run(context.Background(), llm.Request{}))
+	fmt.Println(out.Response.Content)
+	// Output: 订单
+}
+
+// ExampleOrchestrator 用结构化输出生成动态任务。计划只能引用注册过的 worker。
+func ExampleOrchestrator() {
+	planner := exConst{content: `{"tasks":[{"worker":"docs","input":"查最低版本"},{"worker":"changes","input":"查升级影响"}]}`}
+	type plan struct {
+		Tasks []agent.Task `json:"tasks"`
+	}
+	format, err := llm.NewTypedOutput[plan]("plan")
+	if err != nil {
+		panic(err)
+	}
+	o := &agent.Orchestrator{
+		Plan: func(ctx context.Context, req llm.Request) ([]agent.Task, error) {
+			req.System = "按需拆成子任务。docs 查文档，changes 查变更。"
+			format.ApplyTo(&req)
+			resp, err := planner.Generate(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			p, err := format.Unmarshal(resp)
+			return p.Tasks, err
+		},
+		Workers: map[string]agent.Agent{
+			"docs":    &agent.Runner{Client: exConst{content: "需要 Go 1.26"}},
+			"changes": &agent.Runner{Client: exConst{content: "升级构建镜像"}},
+		},
+		MaxTasks: 4, MaxParallel: 2,
+	}
+	out := agent.CollectOutcome(o.Run(context.Background(), llm.Request{Messages: []llm.Message{{Role: llm.User, Content: "升级前需要准备什么"}}}))
+	fmt.Println(out.Response.Content)
+	// Output:
+	// 需要 Go 1.26
+	//
+	// 升级构建镜像
+}

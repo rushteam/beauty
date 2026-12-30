@@ -132,15 +132,18 @@ type Chain struct {
 	Steps []ChainStep
 	Store RunStore
 
+	once    sync.Once
 	resumes sync.Map // runID → chainResume
 }
 
 var _ Agent = (*Chain)(nil)
 
 func (c *Chain) ensureStore() {
-	if c.Store == nil {
-		c.Store = NewMemoryRunStore()
-	}
+	c.once.Do(func() {
+		if c.Store == nil {
+			c.Store = NewMemoryRunStore()
+		}
+	})
 }
 
 func (c *Chain) stepReq(cur llm.Request, i int, prevContent string) llm.Request {

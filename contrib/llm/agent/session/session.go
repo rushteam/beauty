@@ -254,19 +254,24 @@ func (m *Manager) RunIter(ctx context.Context, id string, a agent.Agent, req llm
 		}
 		var intermediates []llm.Message
 		var final *llm.Response
+		var verification *agent.Verification
 		var runID string
 		var log turnLog
 
 		for ev, err := range a.Run(agent.WithApprovalSession(ctx, id), full) {
 			if err != nil {
-				yield(ev, err)
-				return
+				if ev.Type != agent.EventError {
+					yield(ev, err)
+					return
+				}
+				ev.Err = err
 			}
 			log.see(ev)
 			runID = ev.RunID
 			switch ev.Type {
 			case agent.EventFinal:
 				final = ev.Response
+				verification = ev.Verification
 				continue
 			case agent.EventPaused:
 				log.commit(sess)
@@ -293,6 +298,9 @@ func (m *Manager) RunIter(ctx context.Context, id string, a agent.Agent, req llm
 					intermediates = append(intermediates, llm.Message{Role: llm.Tool, ToolCallID: ev.ToolCall.ID, Content: ev.Result})
 				}
 			case agent.EventError:
+				if ev.Verification != nil && ev.Verification.Exhausted && sess.PendingRunID == ev.RunID {
+					sess.PendingRunID = ""
+				}
 				log.commit(sess)
 				sess.UpdatedAt = time.Now()
 				_ = m.Store.Save(ctx, sess)
@@ -315,7 +323,7 @@ func (m *Manager) RunIter(ctx context.Context, id string, a agent.Agent, req llm
 			yield(agent.Event{Type: agent.EventError, Response: final, Err: err}, err)
 			return
 		}
-		yield(agent.Event{Type: agent.EventFinal, Response: final, RunID: runID}, nil)
+		yield(agent.Event{Type: agent.EventFinal, Response: final, RunID: runID, Verification: verification}, nil)
 	}
 }
 
@@ -339,18 +347,23 @@ func (m *Manager) ContinueIter(ctx context.Context, id string, a agent.Agent, re
 
 		var intermediates []llm.Message
 		var final *llm.Response
+		var verification *agent.Verification
 		var runID string
 		var log turnLog
 		for ev, err := range a.Continue(agent.WithApprovalSession(ctx, id), sess.PendingRunID, resolutions) {
 			if err != nil {
-				yield(ev, err)
-				return
+				if ev.Type != agent.EventError {
+					yield(ev, err)
+					return
+				}
+				ev.Err = err
 			}
 			log.see(ev)
 			runID = ev.RunID
 			switch ev.Type {
 			case agent.EventFinal:
 				final = ev.Response
+				verification = ev.Verification
 				continue
 			case agent.EventPaused:
 				log.commit(sess)
@@ -375,6 +388,9 @@ func (m *Manager) ContinueIter(ctx context.Context, id string, a agent.Agent, re
 					intermediates = append(intermediates, llm.Message{Role: llm.Tool, ToolCallID: ev.ToolCall.ID, Content: ev.Result})
 				}
 			case agent.EventError:
+				if ev.Verification != nil && ev.Verification.Exhausted && sess.PendingRunID == ev.RunID {
+					sess.PendingRunID = ""
+				}
 				log.commit(sess)
 				sess.UpdatedAt = time.Now()
 				_ = m.Store.Save(ctx, sess)
@@ -398,7 +414,7 @@ func (m *Manager) ContinueIter(ctx context.Context, id string, a agent.Agent, re
 			yield(agent.Event{Type: agent.EventError, Err: err}, err)
 			return
 		}
-		yield(agent.Event{Type: agent.EventFinal, Response: final, RunID: runID}, nil)
+		yield(agent.Event{Type: agent.EventFinal, Response: final, RunID: runID, Verification: verification}, nil)
 	}
 }
 

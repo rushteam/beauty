@@ -88,19 +88,21 @@ func triggerFrom(ctx context.Context) (TriggerType, string) {
 type EventType string
 
 const (
-	EventToken      EventType = "token"
-	EventStep       EventType = "step"
-	EventToolStart  EventType = "tool_start"
-	EventToolResult EventType = "tool_result"
-	EventSteer      EventType = "steer"
-	EventDiscard    EventType = "discard" // 本步已流出的 token 作废,随后整条重新生成;Err 为触发原因
-	EventPaused     EventType = "paused"  // 等待 Continue;Requirements 非空
-	EventFinal      EventType = "final"
-	EventError      EventType = "error"
+	EventToken        EventType = "token"
+	EventStep         EventType = "step"
+	EventVerification EventType = "verification" // VerifyLoop 每轮验收结果
+	EventToolStart    EventType = "tool_start"
+	EventToolResult   EventType = "tool_result"
+	EventSteer        EventType = "steer"
+	EventDiscard      EventType = "discard" // 本步已流出的 token 作废,随后整条重新生成;Err 为触发原因
+	EventPaused       EventType = "paused"  // 等待 Continue;Requirements 非空
+	EventFinal        EventType = "final"
+	EventError        EventType = "error"
 )
 
 // Event 是 Run / Continue 产出的一条事件。
 type Event struct {
+	Verification *Verification `json:",omitempty"`
 	Type         EventType
 	Step         int
 	Response     *llm.Response
@@ -715,6 +717,9 @@ func (r *Runner) execOne(ctx context.Context, step int, byName map[string]Tool, 
 		tc := tc
 		emit(Event{Type: EventToolStart, Step: step, ToolCall: &tc})
 	}
+	if err := ctx.Err(); err != nil {
+		return toolOutcome{tc: tc, fatal: err}
+	}
 	result, fatal := r.dispatch(ctx, byName, tc, ask, byRes, idx)
 	if fatal != nil {
 		return toolOutcome{tc: tc, result: result, fatal: fatal}
@@ -813,6 +818,11 @@ func (r *Runner) dispatch(ctx context.Context, byName map[string]Tool, tc llm.To
 		var np *NestedPauseError
 		if errors.As(err, &np) {
 			return "", np
+		}
+		var detail *ToolError
+		if errors.As(err, &detail) && detail != nil {
+			data, _ := json.Marshal(detail)
+			return "error: " + string(data), nil
 		}
 		return "error: " + err.Error(), nil
 	}

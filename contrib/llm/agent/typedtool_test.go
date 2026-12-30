@@ -151,3 +151,43 @@ func TestTypedFunc_RunnerIntegration(t *testing.T) {
 		t.Fatalf("tools 未注入: %+v", fc.lastReq.Tools)
 	}
 }
+
+func TestTypedToolFieldTags(t *testing.T) {
+	type input struct {
+		Scope string `json:"scope" description:"搜索范围" enum:"docs,code" example:"docs"`
+		Limit int    `json:"limit" minimum:"1" maximum:"20" example:"3"`
+	}
+	var calls int
+	tool := agent.MustTypedFunc("search", "查资料", func(_ context.Context, in input) (string, error) { calls++; return in.Scope, nil })
+	for _, s := range []string{`"description":"搜索范围"`, `"examples":[3]`, `"examples":["docs"]`} {
+		if !strings.Contains(string(tool.Def.Parameters), s) {
+			t.Fatal(string(tool.Def.Parameters))
+		}
+	}
+	fc := &fakeClient{steps: []*llm.Response{{ToolCalls: []llm.ToolCall{
+		{ID: "1", Name: "search", Arguments: json.RawMessage(`{"scope":"other","limit":3}`)},
+		{ID: "2", Name: "search", Arguments: json.RawMessage(`{"scope":"docs","limit":21}`)},
+		{ID: "3", Name: "search", Arguments: json.RawMessage(`{"scope":"code","limit":1}`)},
+	}}, {Content: "ok"}}}
+	runner := &agent.Runner{Client: fc, Tools: []agent.Tool{tool}, ValidateToolArgs: true}
+	out := agent.CollectOutcome(runner.Run(t.Context(), llm.Request{}))
+	if !out.IsDone() || calls != 1 {
+		t.Fatal(out, calls)
+	}
+	msgs := fc.lastReq.Messages
+	if !strings.Contains(msgs[1].Content, "$.scope") || !strings.Contains(msgs[2].Content, "$.limit") || msgs[3].Content != "code" {
+		t.Fatal(msgs)
+	}
+}
+
+func TestToolErrorHint(t *testing.T) {
+	tool := agent.MustTypedFunc("lookup", "", func(context.Context, struct{}) (string, error) {
+		return "", fmt.Errorf("private context: %w", &agent.ToolError{Code: "bad_id", Message: "unknown item", Hint: "list items first"})
+	})
+	c := &fakeClient{steps: []*llm.Response{{ToolCalls: []llm.ToolCall{{ID: "1", Name: "lookup"}}}, {Content: "ok"}}}
+	r := &agent.Runner{Client: c, Tools: []agent.Tool{tool}}
+	out := agent.CollectOutcome(r.Run(t.Context(), llm.Request{}))
+	if !out.IsDone() || c.lastReq.Messages[1].Content != `error: {"code":"bad_id","message":"unknown item","hint":"list items first"}` {
+		t.Fatal(out, c.lastReq.Messages)
+	}
+}

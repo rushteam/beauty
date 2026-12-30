@@ -10,6 +10,18 @@
 go get github.com/rushteam/beauty/contrib/llm@latest
 ```
 
+## 按任务选入口
+
+一次生成或抽取先用 `llm.Client`，固定路径用 `Chain`、`Router`、`Parallel` 或 `workflow`。需要模型根据工具结果决定下一步时用 `Runner`，需要根据输入动态拆分任务时用 `Orchestrator`。增加调用轮次前，可用 `eval.Suite` 对比质量、用量和延迟。
+
+五种工作流、投票和评测都有独立的 Go 示例。进入 `contrib/llm` 后可直接运行，无需 API Key。
+
+```bash
+go test ./agent ./agent/eval -run '^Example(Chain|Router|Parallel|VoteSelector|Orchestrator|VerifyLoop|Suite)$' -v
+```
+
+见 [工作流示例](agent/example_test.go) 和 [评测示例](agent/eval/suite_test.go)。
+
 ## 核心接口
 
 整个模块围绕两个方法构建:
@@ -277,6 +289,26 @@ resp, _ := out.Final()
 绝对 `WorkDir` 参与自动分组。使用沙箱相对路径时，可以在注册工具前手动设置
 `Tool.SerialGroup`。后台 `shell_start` 启动后立即返回，后台进程的生命周期由 `Jobs` 管理。
 
+### 工具参数和纠错提示
+
+`TypedFunc` 和 `NewTypedOutput` 共用字段标签，支持嵌套结构。用工具描述明确说明调用时机和边界，参数标签补充含义与约束。
+
+```go
+type SearchInput struct {
+    Query string `json:"query" description:"搜索关键词" example:"审批续跑"`
+    Scope string `json:"scope" description:"资料范围" enum:"docs,code" example:"docs"`
+    Limit int    `json:"limit" minimum:"1" maximum:"20" example:"5"`
+}
+```
+
+`enum` 以逗号分隔标量，字符串直接填写，其他类型使用 JSON 字面量。`example` 写入 Schema 的 `examples` 数组。生成时检查标签格式与示例，具体 provider 支持的 Schema 关键字可能不同。运行时设置 `Runner.ValidateToolArgs = true` 才会在调用前校验。工具可以返回 `&agent.ToolError{Code: "bad_id", Message: "无此条目", Hint: "先列出可选条目"}`，模型将收到以 `error: ` 开头的 JSON 错误信息。仅填写允许发给模型的内容。
+
+### 路由和动态子任务
+
+- `Router.Route` 接受请求副本并返回分类名，`Routes` 把分类映射到已配置的 Agent。未知分类走可选的 `Fallback`，分类过程报错会直接返回。
+- `Orchestrator.Plan` 用规则或结构化模型输出构造 `[]agent.Task`。先检查所有任务的 worker 和输入，再把各任务的 `Input` 作为唯一用户消息交给对应 worker。其余请求设置和运行选项沿用原请求。默认最多 16 个任务、4 个并发，分别由 `MaxTasks` 和 `MaxParallel` 调整。复用同一个 worker 时，其依赖也须支持并发。
+- 结果按计划顺序拼接，默认缺少任何分支结果即失败。自定义 `Combine` 可处理部分失败的 nil 分支。两种编排都可在原实例上 `Continue`，需提交全部审批决议，直接使用返回的 `Requirement.ID`。进程重启后需重新建立任务，涉及写入时由业务保证幂等。
+
 ### 规划 / 团队 / 策略包装
 
 `RunOutcome.Status` 为 `done` / `paused` / `error`。`out.Final()` 在 Done 时返回 `*Response`,Paused 时返回 `ErrPaused`。
@@ -307,7 +339,8 @@ resp, _ := out.Final() // researcher 可 "HANDOFF: writer ..." 移交给 writer
 **策略包装器**(在任意 `Agent` 之上再包一层运行策略,判定/校验逻辑是 policy,由你注入):
 
 - **`BestOfN`**:并行跑 N 次,用 `Selector` 选最佳(默认 `LongestSelector`;可换成让另一个模型打分)。
-- **`VerifyLoop`**:Ralph 式「跑→校验→带反馈重跑」,直到 `Verifier` 通过或到 `MaxRounds`(默认 3)。
+- `BestOfN.Select = agent.VoteSelector(0, nil)` 按去掉首尾空白的正文投票。默认要求成功返回的候选中过半，可指定绝对票数与分组函数。并列或票数不足返回 `ErrNoConsensus`。用 `RunOutcome.Usage` 查看所有候选的总用量。
+- `VerifyLoop` 每轮发送 `EventVerification`，记录 `Round`、`Passed`、`Feedback` 和 `Exhausted`。默认最多 3 轮，耗尽时仍返回最后回复，此时 `out.IsDone()` 为真，`out.Verification.Passed` 为假。设置 `Strict: true` 后耗尽返回 `ErrVerificationFailed`。审批恢复延续原轮次。中间步骤和工具事件可观测，草稿 token 不直接推给用户。仅把已验收的最终内容用于需要质量保证的操作。
 
 ```go
 best := &agent.BestOfN{Agent: r, N: 3}                 // Select 为 nil → 选最长
@@ -467,6 +500,10 @@ Store 实现 `RunCoordinator` 时(`MemoryRunStore`、`llmcheckpoint` 的 Redis/S
 重新生成、用户插话、节点返工)把一次运行评为 `Clean`/`Reworked`/`Failed`;
 `ProbWorse` 用 Beta 后验精确计算"候选组更差"的概率,`Decide` 据此给出继续/通过/止损;
 `Compare` 换位双评(两轮一致才采信)抵消 LLM 裁判的位置偏好,`LLMJudge` 是基于 `llm.Client` 的裁判实现。
+
+离线对照用 `eval.Suite{Cases: cases, Baseline: oldAgent, Candidate: newAgent}.Run(ctx)`。每个 `eval.Case` 提供请求和可选的 `Check` 验收函数。`WantTools` 为 nil 时跳过工具选择检查，空切片要求全程不使用工具，其他值按工具名及次数比对。共享验收规则放入 `Evaluators`。使用隔离的会话和模拟工具，避免两组互相影响或重复写入。
+
+报告保留每对样本、验收错误与两组汇总。`SuccessRate()` 包含返工后通过的用例，`CleanRate()` 只算一次通过。校验耗尽、执行错误和离线未完成的审批都计为失败。没有业务断言时，正常完成只能证明执行成功。工具统计依赖可见的工具事件，`Usage` 以每段 Run / Continue 的事件为准。路由、规划、校验或合并回调中自行发起的模型调用，需在客户端用 `llm.Metered` 另行计量。
 
 ### OTel 可观测性(`OTelMiddleware`)
 

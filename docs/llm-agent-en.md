@@ -7,6 +7,12 @@ Each layer is its own Go module. `llm` depends on neither the beauty core nor MC
 Prompt text, model choice, temperature, cost, and which tools or guards to enable stay with the caller. This page maps mechanisms and data flow.
 Package-level API: [contrib/llm README](../contrib/llm/README.md).
 
+## Choose an execution model
+
+Use `llm.Client` for a single generation or extraction. Use `Chain`, `Router`, `Parallel`, or `workflow` for predefined steps and gates. Use `Runner` when the next action depends on tool feedback, or `Orchestrator` to split a request into tasks at run time.
+
+Start with the [executable examples](../contrib/llm/agent/example_test.go). Compare success rates, rework, tool selection, usage, and latency on [paired cases](../contrib/llm/agent/eval/suite_test.go) before adding steps.
+
 ## Data flow
 
 A request enters the agent from the top. Model and tool results travel back along the same path.
@@ -96,10 +102,12 @@ Use code composition for simple flows. Use `llm/agent/workflow` for branches, lo
 | Primitive | Behavior |
 |---|---|
 | `Chain` | The previous final text is the next input. Any pause pauses the chain. |
+| `Router` | Choose a registered agent by key, with an optional fallback for unknown keys. |
+| `Orchestrator` | Plan tasks per request, limit concurrency, and combine worker responses in plan order. |
 | `Team` | A member writes `HANDOFF: <name> <input>` to transfer. A cap and a loop detector apply. |
 | `Parallel` | Different agents run the same request concurrently; a Combiner merges them. |
-| `BestOfN` | The same agent runs N times; a Selector picks one (longest by default). |
-| `VerifyLoop` | After a run, a verifier may reject it and rerun with feedback. |
+| `BestOfN` | The same agent runs N times; a selector picks one. Use VoteSelector for consensus. |
+| `VerifyLoop` | Each round reports verification and feedback. On exhaustion, Strict returns an error. The default returns the last draft with a failed verification. |
 | `GroupChat` | One speaker per turn; history is broadcast. Default selection is round-robin; selection and termination are replaceable. |
 | `workflow` | Agent / LLM / condition / transform nodes, direct edges, conditional edges, fan-out / fan-in, checkpoints. |
 
@@ -133,7 +141,8 @@ Runnable examples: [agentservice](../examples/agentservice) (guards, tool loop, 
 
 - The vector store implementation in-tree is in-memory. Implement `vector.Store` for pgvector or Qdrant.
 - The resume callback for a paused `AgentAsTool` child lives in process memory, not in `RunStore`. After the parent process restarts, that child's Continue cannot be reattached.
-- Evaluation is the `EvaluatorMiddleware` callback. There is no built-in eval set.
+- Supply cases and acceptance checks to `eval.Suite`. Use `llm.Metered` for separate model calls inside callbacks.
+- Resume paused `Router` and `Orchestrator` runs on the same instance using the returned requirement IDs.
 - Group-chat speaker selection defaults to round-robin. To let a model pick the next speaker, set `GroupChatManager.SelectNextAgent`.
 - Image generation, image edit, and speech exist on the OpenAI provider. Gemini, Anthropic, and Bedrock cover chat, streaming, and tool calls (and some embeddings).
 

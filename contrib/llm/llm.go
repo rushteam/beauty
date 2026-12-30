@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"iter"
+	"slices"
 )
 
 // Role 是对话角色。
@@ -315,3 +316,35 @@ func MarkSource(msgs []Message, s SourceType) []Message {
 
 // ErrNoClients 表示 Fallback 没有可用的下游 client。
 var ErrNoClients = errors.New("llm: no clients")
+
+// Clone 深拷贝请求,供独立评测与并发分支使用。
+func (r Request) Clone() Request {
+	r.Messages = slices.Clone(r.Messages)
+	for i := range r.Messages {
+		m := &r.Messages[i]
+		m.Parts = slices.Clone(m.Parts)
+		m.ToolCalls = slices.Clone(m.ToolCalls)
+		for j := range m.ToolCalls {
+			m.ToolCalls[j].Arguments = slices.Clone(m.ToolCalls[j].Arguments)
+		}
+	}
+	r.Stop = slices.Clone(r.Stop)
+	r.Tools = slices.Clone(r.Tools)
+	for i := range r.Tools {
+		r.Tools[i].Parameters = slices.Clone(r.Tools[i].Parameters)
+	}
+	if r.ResponseFormat != nil {
+		f := *r.ResponseFormat
+		if f.JSONSchema != nil {
+			s := *f.JSONSchema
+			s.Schema = slices.Clone(s.Schema)
+			f.JSONSchema = &s
+		}
+		r.ResponseFormat = &f
+	}
+	if r.Thinking != nil {
+		t := *r.Thinking
+		r.Thinking = &t
+	}
+	return r
+}

@@ -119,3 +119,13 @@ func marshalToolOutput[Out any](output Out) (string, error) {
 	}
 	return string(b), nil
 }
+
+// ToolError 向模型返回可纠正的错误。字段会作为 JSON 出现在工具结果的 "error: " 后,
+// 只放可公开的消息和修正提示。普通 error 沿用原来的文本格式。
+type ToolError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Hint    string `json:"hint,omitempty"`
+}
+
+func (e *ToolError) Error() string { return e.Message }

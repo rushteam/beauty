@@ -59,6 +59,7 @@ type Resolution struct {
 
 // RunOutcome 是 Agent.Run / Continue 的统一结果。
 type RunOutcome struct {
+	Verification     *Verification `json:",omitempty"` // VerifyLoop 最终验收结果,未校验时为空
 	Status           RunStatus
 	RunID            string
 	Response         *llm.Response // Done 时为终态;Paused 时为触发暂停的那轮模型输出
@@ -155,21 +156,29 @@ func CollectOutcome(seq iter.Seq2[Event, error]) RunOutcome {
 	var sawStep bool
 	for ev, err := range seq {
 		if err != nil {
-			out := outcomeError("", last, msgs, err)
-			out.Usage = usage
+			resp := ev.Response
+			if resp == nil {
+				resp = last
+			}
+			out := outcomeError(ev.RunID, resp, msgs, err)
+			out.Verification = ev.Verification
+			out.Usage = usageFromSteps(sawStep, usage, resp)
 			return out
 		}
 		switch ev.Type {
 		case EventFinal:
 			out := outcomeDone(ev.RunID, ev.Response, msgs)
+			out.Verification = ev.Verification
 			out.Usage = usageFromSteps(sawStep, usage, ev.Response)
 			return out
 		case EventPaused:
 			out := outcomePaused(ev.RunID, ev.Response, msgs, ev.Requirements)
+			out.Verification = ev.Verification
 			out.Usage = usageFromSteps(sawStep, usage, ev.Response)
 			return out
 		case EventError:
 			out := outcomeError(ev.RunID, ev.Response, msgs, ev.Err)
+			out.Verification = ev.Verification
 			out.Usage = usageFromSteps(sawStep, usage, ev.Response)
 			return out
 		case EventStep:

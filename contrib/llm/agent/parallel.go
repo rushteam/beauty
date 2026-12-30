@@ -28,8 +28,7 @@ func ConcatCombiner(_ context.Context, _ llm.Request, cands []*llm.Response) (*l
 		if c.Content != "" {
 			parts = append(parts, c.Content)
 		}
-		usage.InputTokens += c.Usage.InputTokens
-		usage.OutputTokens += c.Usage.OutputTokens
+		usage = usage.Add(c.Usage)
 		if model == "" {
 			model = c.Model
 		}
@@ -44,6 +43,7 @@ type Parallel struct {
 	Combine Combiner
 	Store   RunStore
 
+	once    sync.Once
 	resumes sync.Map // runID → map[int]parallelBranch
 }
 
@@ -55,9 +55,11 @@ type parallelBranch struct {
 var _ Agent = (*Parallel)(nil)
 
 func (p *Parallel) ensureStore() {
-	if p.Store == nil {
-		p.Store = NewMemoryRunStore()
-	}
+	p.once.Do(func() {
+		if p.Store == nil {
+			p.Store = NewMemoryRunStore()
+		}
+	})
 }
 
 func (p *Parallel) cp() OrchestratorCheckpoint {
@@ -84,11 +86,18 @@ func (p *Parallel) Run(ctx context.Context, req llm.Request, opts ...Option) ite
 		runID := newRunID()
 		p.cp().Started(ctx, runID, req)
 
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var stopped bool
 		var yieldMu sync.Mutex
 		safeYield := func(ev Event, err error) bool {
 			yieldMu.Lock()
 			defer yieldMu.Unlock()
-			return yield(ev, err)
+			if !stopped && !yield(ev, err) {
+				stopped = true
+				cancel()
+			}
+			return !stopped
 		}
 
 		outs := make([]RunOutcome, len(p.Agents))
@@ -101,10 +110,13 @@ func (p *Parallel) Run(ctx context.Context, req llm.Request, opts ...Option) ite
 					outs[i] = outcomeError("", nil, nil, fmt.Errorf("agent: Parallel branch %d nil", i))
 					return
 				}
-				outs[i] = p.streamBranch(ctx, p.Agents[i], req, safeYield, opts...)
+				outs[i] = p.streamBranch(ctx, p.Agents[i], req.Clone(), safeYield, opts...)
 			}(i)
 		}
 		wg.Wait()
+		if stopped {
+			return
+		}
 
 		out := p.collect(ctx, runID, req, outs)
 		out = p.cp().recordFailure(ctx, out)

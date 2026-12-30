@@ -3,7 +3,12 @@ package llm
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
+	"strconv"
+	"strings"
+
+	"github.com/rushteam/beauty/contrib/llm/schema"
 )
 
 // ---- 结构化输出 Format 抽象 ----
@@ -83,14 +88,18 @@ func WithStrict(strict bool) SchemaOption {
 }
 
 // GenerateSchema 从 Go 类型生成 JSON Schema(简化版,覆盖常用类型)。
-// 供 Tool 参数、结构化输出等场景复用。
+// 供 Tool 参数、结构化输出等场景复用。字段支持 description、example、
+// 逗号分隔的标量 enum、数值 minimum/maximum。声明错误返回字段路径。
 func GenerateSchema(t reflect.Type) (json.RawMessage, error) {
 	return generateSchema(t)
 }
 
 // generateSchema 从 Go 类型生成 JSON Schema(简化版,覆盖常用类型)。
 func generateSchema(t reflect.Type) (json.RawMessage, error) {
-	schema := buildSchema(t)
+	schema, err := buildSchema(t, make(map[reflect.Type]bool))
+	if err != nil {
+		return nil, err
+	}
 	b, err := json.Marshal(schema)
 	if err != nil {
 		return nil, err
@@ -98,31 +107,38 @@ func generateSchema(t reflect.Type) (json.RawMessage, error) {
 	return b, nil
 }
 
-func buildSchema(t reflect.Type) map[string]any {
+func buildSchema(t reflect.Type, stack map[reflect.Type]bool) (map[string]any, error) {
+	if t == nil {
+		return nil, fmt.Errorf("llm: missing schema type")
+	}
+	if stack[t] {
+		return nil, fmt.Errorf("llm: recursive schema type %v", t)
+	}
+	stack[t] = true
+	defer delete(stack, t)
 	for t.Kind() == reflect.Ptr {
 		t = t.Elem()
 	}
 
 	switch t.Kind() {
 	case reflect.Bool:
-		return map[string]any{"type": "boolean"}
+		return map[string]any{"type": "boolean"}, nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return map[string]any{"type": "integer"}
+		return map[string]any{"type": "integer"}, nil
 	case reflect.Float32, reflect.Float64:
-		return map[string]any{"type": "number"}
+		return map[string]any{"type": "number"}, nil
 	case reflect.String:
-		return map[string]any{"type": "string"}
-	case reflect.Slice, reflect.Array:
-		return map[string]any{
-			"type":  "array",
-			"items": buildSchema(t.Elem()),
+		return map[string]any{"type": "string"}, nil
+	case reflect.Slice, reflect.Array, reflect.Map:
+		elem, err := buildSchema(t.Elem(), stack)
+		if err != nil {
+			return nil, err
 		}
-	case reflect.Map:
-		return map[string]any{
-			"type":                 "object",
-			"additionalProperties": buildSchema(t.Elem()),
+		if t.Kind() == reflect.Map {
+			return map[string]any{"type": "object", "additionalProperties": elem}, nil
 		}
+		return map[string]any{"type": "array", "items": elem}, nil
 	case reflect.Struct:
 		properties := map[string]any{}
 		var required []string
@@ -148,7 +164,14 @@ func buildSchema(t reflect.Type) map[string]any {
 			if name == "" {
 				name = f.Name
 			}
-			properties[name] = buildSchema(f.Type)
+			child, err := buildSchema(f.Type, stack)
+			if err == nil {
+				err = applyFieldTags(f, child)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", name, err)
+			}
+			properties[name] = child
 			if !omitempty {
 				required = append(required, name)
 			}
@@ -161,9 +184,9 @@ func buildSchema(t reflect.Type) map[string]any {
 		if len(required) > 0 {
 			schema["required"] = required
 		}
-		return schema
+		return schema, nil
 	default:
-		return map[string]any{"type": "string"}
+		return map[string]any{"type": "string"}, nil
 	}
 }
 
@@ -178,4 +201,70 @@ func splitJSONTag(tag string) []string {
 	}
 	parts = append(parts, tag[start:])
 	return parts
+}
+
+func applyFieldTags(f reflect.StructField, dst map[string]any) error {
+	if desc := f.Tag.Get("description"); desc != "" {
+		dst["description"] = desc
+	}
+	for _, key := range []string{"minimum", "maximum"} {
+		raw, ok := f.Tag.Lookup(key)
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseFloat(raw, 64)
+		if (dst["type"] != "integer" && dst["type"] != "number") || err != nil || math.IsInf(n, 0) || math.IsNaN(n) {
+			return fmt.Errorf("invalid %s %q for %s", key, raw, dst["type"])
+		}
+		dst[key] = n
+	}
+	if lo, ok := dst["minimum"].(float64); ok {
+		if hi, ok := dst["maximum"].(float64); ok && lo > hi {
+			return fmt.Errorf("minimum exceeds maximum")
+		}
+	}
+	if raw, ok := f.Tag.Lookup("enum"); ok {
+		if dst["type"] == "object" || dst["type"] == "array" {
+			return fmt.Errorf("enum requires a scalar")
+		}
+		var values []any
+		for _, part := range strings.Split(raw, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				return fmt.Errorf("empty enum member")
+			}
+			value, err := fieldValue(dst, part)
+			if err != nil {
+				return fmt.Errorf("enum %q: %w", part, err)
+			}
+			values = append(values, value)
+		}
+		dst["enum"] = values
+	}
+	if raw, ok := f.Tag.Lookup("example"); ok {
+		value, err := fieldValue(dst, raw)
+		if err != nil {
+			return fmt.Errorf("example: %w", err)
+		}
+		dst["examples"] = []any{value}
+	}
+	return nil
+}
+
+func fieldValue(dst map[string]any, raw string) (any, error) {
+	var value any = raw
+	if dst["type"] != "string" {
+		if err := json.Unmarshal([]byte(raw), &value); err != nil {
+			return nil, err
+		}
+	}
+	def, err := json.Marshal(dst)
+	if err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	return value, schema.Validate(def, data)
 }

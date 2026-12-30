@@ -14,6 +14,19 @@ import (
 
 var _ Agent = (*Runner)(nil)
 
+// 消费方提前退出时取消模型和工具调用。并发工具事件已经由 execToolCalls 串行化。
+// 取消后底层还可能执行收尾逻辑,不能再次调用已返回 false 的 yield。
+func stopOnBreak(cancel context.CancelFunc, yield func(Event, error) bool) func(Event, error) bool {
+	stopped := false
+	return func(ev Event, err error) bool {
+		if !stopped && !yield(ev, err) {
+			stopped = true
+			cancel()
+		}
+		return !stopped
+	}
+}
+
 // Run 启动工具循环,返回事件流;终态为 EventFinal / EventPaused / EventError。
 func (r *Runner) Run(ctx context.Context, req llm.Request, opts ...Option) iter.Seq2[Event, error] {
 	core := r.coreRunFunc()
@@ -27,6 +40,9 @@ func (r *Runner) Run(ctx context.Context, req llm.Request, opts ...Option) iter.
 // Continue 恢复暂停的 run,返回事件流。
 func (r *Runner) Continue(ctx context.Context, runID string, resolutions []Resolution, opts ...Option) iter.Seq2[Event, error] {
 	return func(yield func(Event, error) bool) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		yield = stopOnBreak(cancel, yield)
 		r.ensureStore()
 
 		maxSteps := r.MaxSteps
@@ -89,6 +105,9 @@ func reqFromContinueOpts(opts []Option) llm.Request {
 func (r *Runner) coreRunFunc() AgentRunFunc {
 	return func(ctx context.Context, req llm.Request, opts ...Option) iter.Seq2[Event, error] {
 		return func(yield func(Event, error) bool) {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			yield = stopOnBreak(cancel, yield)
 			r.ensureStore()
 
 			maxSteps := r.MaxSteps
@@ -392,6 +411,11 @@ func (r *Runner) runLoop(ctx context.Context, runID string, req llm.Request, msg
 			}
 		}
 		r.emitEvent(ctx, runID, emit, Event{Type: EventStep, Step: step, Response: resp, RunID: runID})
+		if err := ctx.Err(); err != nil {
+			out := outcomeError(runID, last, msgs, err)
+			r.afterTurn(ctx, &out)
+			return out
+		}
 
 		if len(resp.ToolCalls) == 0 {
 			if verr := r.checkOutput(resp.Content); verr != nil {

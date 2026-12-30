@@ -150,3 +150,19 @@ func (a *queueAgent) next() iter.Seq2[agent.Event, error] {
 }
 
 func (a *queueAgent) Info() agent.Info { return agent.Info{Name: "queue"} }
+
+func TestManagerVerifyUsage(t *testing.T) {
+	for _, strict := range []bool{true, false} {
+		store := session.NewMemoryStore()
+		mgr := &session.Manager{Store: store}
+		resp := &llm.Response{Content: "draft", Usage: llm.Usage{InputTokens: 5}}
+		step := []agent.Event{{Type: agent.EventFinal, Response: resp}}
+		v := &agent.VerifyLoop{Agent: &queueAgent{scripts: [][]agent.Event{step, step}}, Strict: strict, MaxRounds: 2,
+			Verify: func(context.Context, *llm.Response) (bool, string, error) { return false, "again", nil }}
+		out := mgr.Run(t.Context(), "session", v, llm.Request{Messages: []llm.Message{{Role: llm.User, Content: "test"}}})
+		sess, err := store.Load(t.Context(), "session")
+		if err != nil || sess == nil || sess.Usage.InputTokens != 10 || out.Usage.InputTokens != 10 || out.Verification == nil || !out.Verification.Exhausted || out.IsDone() == strict {
+			t.Fatal(sess, err, out)
+		}
+	}
+}

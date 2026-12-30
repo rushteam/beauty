@@ -1,6 +1,8 @@
 package llm_test
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/rushteam/beauty/contrib/llm"
@@ -82,5 +84,40 @@ func TestTypedOutput_NonStrict(t *testing.T) {
 	}
 	if typed.Format().JSONSchema.Strict {
 		t.Error("Strict should be false when WithStrict(false)")
+	}
+}
+
+func TestSchemaFieldTags(t *testing.T) {
+	type inner struct {
+		Level int `json:"level" enum:"1,2" example:"2"`
+	}
+	type nested struct {
+		Rows []inner `json:"rows"`
+	}
+	v, err := llm.NewTypedOutput[nested]("nested")
+	if err != nil || !strings.Contains(string(v.Format().JSONSchema.Schema), `"enum":[1,2]`) {
+		t.Fatal(v, err)
+	}
+	type recursive struct{ Next *recursive }
+	for _, typ := range []any{
+		struct {
+			X string `minimum:"1"`
+		}{}, struct {
+			X int `minimum:"2" maximum:"1"`
+		}{},
+		struct {
+			X int `maximum:"NaN"`
+		}{}, struct {
+			X string `enum:"a,,b"`
+		}{},
+		struct {
+			X int `enum:"1,x"`
+		}{}, struct {
+			X string `enum:"a,b" example:"z"`
+		}{}, recursive{},
+	} {
+		if _, err := llm.GenerateSchema(reflect.TypeOf(typ)); err == nil {
+			t.Errorf("accepted %T", typ)
+		}
 	}
 }

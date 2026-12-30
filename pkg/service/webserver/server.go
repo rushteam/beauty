@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/rushteam/beauty/pkg/service/discover"
@@ -172,33 +171,43 @@ type Server struct {
 }
 
 func (s *Server) Start(ctx context.Context) error {
-	var readyOnce sync.Once
-	signalReady := func() { readyOnce.Do(func() { close(s.ready) }) }
-	defer signalReady()
-
 	ln, err := net.Listen("tcp", s.Server.Addr)
 	if err != nil {
 		return err
 	}
 	s.Server.Addr = ln.Addr().String()
-	signalReady()
+	return s.serve(ctx, ln)
+}
+
+func (s *Server) serve(ctx context.Context, ln net.Listener) error {
+	close(s.ready)
+	serveDone := make(chan struct{})
+	var serveErr error
 	go func() {
+		defer close(serveDone)
 		logger.Info("web server serve", slog.String("addr", s.Server.Addr))
-		var serveErr error
 		if s.Server.TLSConfig != nil {
 			serveErr = s.Serve(tls.NewListener(ln, s.Server.TLSConfig))
 		} else {
 			serveErr = s.Serve(ln)
 		}
-		if serveErr != nil && serveErr != http.ErrServerClosed {
-			logger.Error("web server serve failed", "error", serveErr)
+		if serveErr == http.ErrServerClosed {
+			serveErr = nil
 		}
 	}()
-	<-ctx.Done()
+	select {
+	case <-serveDone:
+	case <-ctx.Done():
+	}
 	logger.Info("web server stopping...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
 	defer cancel()
-	if err := s.Shutdown(shutdownCtx); err != nil {
+	err := s.Shutdown(shutdownCtx)
+	<-serveDone
+	if serveErr != nil {
+		return serveErr
+	}
+	if err != nil {
 		logger.Error("web server shutdown error", "error", err)
 		return err
 	}

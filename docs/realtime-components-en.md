@@ -1499,6 +1499,87 @@ log.Reset("u1", "kill")        // refresh periodic quest
 - Four states: Locked (prerequisite incomplete) → InProgress → Achieved → Claimed;
 - Distinguish from counter (window count, expires): questlog is "accumulate toward goal + claim state machine", progress doesn't decrease over time. See `examples/questlog`.
 
+### Evaluate multiple thresholds from stored progress
+
+Call `Evaluate` to preview a change before committing it. Keep the same strictly increasing
+positive thresholds for the round. Progress starts at zero, accepts nonnegative deltas and
+stops at the final threshold.
+
+```go
+targets := []int64{5, 10, 20}
+before := questlog.Cursor{Value: 4}
+after, crossed, err := questlog.Evaluate(targets, before, 8)
+// after.Value = 12, crossed = [{1 5} {2 10}], err = nil
+```
+
+The result lists every threshold in `(before.Value, after.Value]` in ascending order.
+Stage numbers start at 1. Invalid input returns the original cursor, no crossings and
+one of `ErrThresholds`, `ErrProgress` or `ErrDelta`.
+
+`Evaluate` leaves `Log` untouched and runs no claim callbacks. Keep the rule version
+with the round and commit the event receipt, progress and crossings in one transaction.
+After rollback, retry from 4. After commit, replay the receipt for a duplicate event.
+Applying the same delta again from 12 would incorrectly advance the cursor to 20.
+
+### Save and restore a Log
+
+Use `log.Snapshot()` to capture progress and claims for all owners. After validation,
+`log.Restore(snapshot)` atomically replaces the complete state. To restore one owner,
+pass the complete output of `log.List(owner)` to `log.RestoreOwner(owner, states)`.
+Neither operation fires claim callbacks.
+
+```go
+data, err := json.Marshal(log.Snapshot())
+if err != nil {
+    return err
+}
+// Construct restored with the same version of the definitions.
+var saved questlog.Snapshot[string]
+if err := json.Unmarshal(data, &saved); err != nil {
+    return err
+}
+return restored.Restore(saved)
+```
+
+IDs must retain equality across a JSON round trip. Supply definitions, metadata and callbacks
+when constructing the new log. Missing states, duplicate IDs, changed targets or inconsistent
+statuses produce `ErrSnapshot` and leave the log unchanged. A full restore overwrites later
+writes. Check the rule version and finish restoring before accepting new events.
+
+### Cumulative reports and repeated rounds
+
+For nonnegative cumulative reports, compute `delta := max(reported-cur.Value, 0)`
+and call `Evaluate(targets, cur, delta)`. With a final threshold of 12, reports of 10, 8 and 12
+produce progress of 10, 10 and 12. See the [runnable examples](../pkg/game/questlog/cycle_test.go).
+
+Use `EvaluateCycle` for identical rounds with automatic carryover. With thresholds of 5 and 10,
+adding 22 to 4 finishes two rounds and leaves 6 in the third.
+
+```go
+cur := questlog.CycleCursor{Value: 4}
+next, crossed, err := questlog.EvaluateCycle([]int64{5, 10}, cur, 22)
+if err != nil {
+    return err
+}
+for c := range crossed {
+    fmt.Println(c.Round, c.Stage, c.Threshold)
+}
+fmt.Println(next.Completed, next.Value) // 2 6
+```
+
+Hitting the final threshold exactly completes the round with zero remainder. The iterator
+yields crossings in order by round and stage, both starting at 1. For large increments,
+stop early or skip iteration entirely. Round overflow returns `ErrRoundOverflow`.
+For explicit restarts, use `Evaluate` with a fresh zero-value `Cursor` when allowed.
+
+### Calendar windows
+
+`pkg/foundation/period` uses the input time zone and half-open intervals `[Start, End)`.
+Set `at := eventTime.In(loc)` and call `period.Day(at)`, `period.Month(at)` or
+`week, err := period.Week(at, time.Monday)`. An invalid weekday returns `period.ErrWeekday`.
+Use `week.Contains(t)` to check membership. A local day can span 23 or 25 hours during
+daylight saving transitions. The application selects the window and stores progress.
+
 ## Quick Reference: pkg/game/leveling (Experience / Level Curve)
 
 Add experience to current total; compute new level/levels gained/progress within level. Pure computation, stateless.

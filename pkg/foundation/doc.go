@@ -27,6 +27,7 @@
 //	diff        — LCS 差异 + 补丁、JSON Patch(RFC6902)、三路合并
 //	crdt        — 无冲突复制数据类型(GCounter/PNCounter/GSet/ORSet/LWW)
 //	pagination  — 分页工具
+//	period      — 按时区计算日、周、月日历窗口
 //	priority    — 优先队列
 //	pipeline    — 管道(stage→stage)
 //	dag         — DAG 拓扑排序与并发执行

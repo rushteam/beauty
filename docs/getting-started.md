@@ -303,6 +303,34 @@ conn, _ := grpcclient.DialContext(ctx, "etcd://127.0.0.1:2379/helloworld.rpc")
 conn, _ := grpcclient.DialContext(ctx, "nacos://127.0.0.1:8848/helloworld.rpc")
 ```
 
+### Readiness and service errors
+
+`app.Ready()` becomes true when the application enters `Start`. Use `app.ServicesReady()`
+for a startup check that waits for every `ReadyNotifier` and the return of each
+registration call. Services without a notifier have no listener check. Background
+registration and application dependencies may still be pending. Both methods
+return false once shutdown begins.
+
+HTTP, gRPC and TCP servers close their `Ready()` channels only after binding a
+listener. When starting one directly, also wait for the result of `Start` so
+a bind failure cannot leave a waiter blocked.
+
+```go
+app := beauty.New(
+    beauty.WithWebServer(":8080", mux),
+    beauty.WithServiceErrorPropagation(true),
+)
+if err := app.Start(ctx); err != nil {
+    return err
+}
+```
+
+By default Beauty logs service errors and returns nil. With propagation enabled,
+`Start` returns the first service or registry call error after all services and
+`EventAfterRun` hooks finish. A service returning its canceled context error during
+normal shutdown does not count as a failure. Any service returning still triggers
+shutdown, even when it returns nil.
+
 On shutdown Beauty deregisters first, optionally waits (`beauty.WithShutdownDrainDelay`), then stops the server.
 
 | Concern | API |

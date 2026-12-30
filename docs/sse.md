@@ -50,6 +50,26 @@ type Event struct {
 |------|------|
 | `WithWriteTimeout(d)` | 单次事件写入的截止时间，默认 `DefaultWriteTimeout`（30s）。这是**每次写入**超时（每条事件重置），不会掐断长连接，但慢/死客户端单次写卡住即报错退出，避免 goroutine 被钉死。传 `0` 关闭（慎用）。 |
 
+## 首写前返回 HTTP 错误
+
+默认在回调前发送 HTTP 200 并刷新。若订阅或初始化可能失败，使用 `WithLazyStart()`。第一次 `Send` 或 `Comment` 会提交响应头，心跳也算首写。
+
+```go
+mux.Handle("/events", sse.Stream(subscribe,
+    sse.WithLazyStart(),
+    sse.WithBeforeStartErrorHandler(func(w http.ResponseWriter, r *http.Request, err error) {
+        http.Error(w, "subscription unavailable", http.StatusServiceUnavailable)
+    }),
+    sse.WithStreamErrorHandler(func(r *http.Request, sink sse.Sink, err error) {
+        _ = sink.Send(sse.Event{Event: "error", Data: "stream interrupted"})
+    }),
+))
+```
+
+- 首写前失败默认返回 HTTP 500，响应体不含原始错误。使用 `WithBeforeStartErrorHandler` 自定义状态码和响应体。成功返回但没有写入时，发送空的 SSE 响应。
+- 首写后无法再更改状态码。默认错误注释包含原始错误文本，可用 `WithStreamErrorHandler` 转为公开信息。请求已取消时跳过错误处理。
+- 延迟启动会清除等待首写期间的写截止时间。请为上游初始化设置超时。首次写入后沿用逐次写超时。并发推送须在回调返回前结束。
+
 ## 行为细节
 
 - 自动设置 `Content-Type: text/event-stream`、`Cache-Control: no-cache`、

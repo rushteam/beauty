@@ -2,6 +2,7 @@ package beauty
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,12 @@ func WithRegistry(r discover.Registry) Option {
 	}
 }
 
+// WithServiceErrorPropagation 让 Start 在所有服务退出、钩子执行完后返回首个
+// 服务或注册错误。默认仅记录错误。正常关停引起的上下文取消不计入错误。
+func WithServiceErrorPropagation(enabled bool) Option {
+	return func(app *App) { app.propagateErrors = enabled }
+}
+
 // WithShutdownDrainDelay 设置优雅退出时"先注销、再停服"之间的排空等待。
 // 关闭时框架会先从注册中心注销实例，等待该时长让客户端/负载均衡感知到下线，
 // 再开始停止服务端，从而避免关闭瞬间仍有新请求被路由到本实例（滚动发布零停机）。
@@ -94,12 +101,13 @@ type ServiceKind interface {
 
 // App ..
 type App struct {
-	ready      atomic.Int32
-	hooksMu    sync.Mutex
-	hooks      map[HookEvent][]HookFunc
-	services   []Service
-	registry   []discover.Registry
-	drainDelay time.Duration
+	run             atomic.Pointer[appRun]
+	propagateErrors bool
+	hooksMu         sync.Mutex
+	hooks           map[HookEvent][]HookFunc
+	services        []Service
+	registry        []discover.Registry
+	drainDelay      time.Duration
 }
 
 // Hook add a hook func to stage
@@ -129,39 +137,52 @@ func New(opts ...Option) *App {
 	return s
 }
 
-// Start ..
+// appRun 只属于本次 Start。服务退出期间仍持有运行权，避免并发重复启动。
+type appRun struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	pending atomic.Int64
+	errOnce sync.Once
+	err     error
+}
+
+func (r *appRun) reportError(ctx context.Context, message string, err error) {
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return
+	}
+	r.errOnce.Do(func() { r.err = err })
+	logger.Error(message, "error", err)
+}
+
+// Start 启动所有服务。任一服务返回或 ctx 取消时，等待所有服务退出。
 func (s *App) Start(ctx context.Context) error {
-	if !s.ready.CompareAndSwap(0, 1) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	run := &appRun{ctx: ctx, cancel: cancel}
+	run.pending.Store(int64(len(s.services)))
+	if !s.run.CompareAndSwap(nil, run) {
 		return nil
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	signals.NotifyShutdownContext(ctx, func() {
-		s.ready.Swap(0)
-		cancel()
-	})
+	defer s.run.Store(nil)
+	signals.NotifyShutdownContext(ctx, cancel)
 	s.runHooks(EventBeforeRun)
 
-	// svcWg 追踪所有 srv.Start() goroutine，shutdown 时等它们全部退出
-	var svcWg sync.WaitGroup
 	for _, srv := range s.services {
-		s.startService(ctx, &svcWg, srv, cancel)
+		s.startService(run, srv)
 	}
-
-	// 等待 ctx 取消（signal、外部 cancel 或任意服务退出）
 	<-ctx.Done()
-
-	// shutdown 路径：标记不再就绪
-	s.ready.Swap(0)
-
-	// 等待所有服务的 Start() 返回，确保 in-flight 请求处理完毕
-	svcWg.Wait()
-
+	run.wg.Wait()
 	s.runHooks(EventAfterRun)
 	defer logger.Sync()
+	if s.propagateErrors {
+		return run.err
+	}
 	return nil
 }
 
-func (s *App) startService(ctx context.Context, wg *sync.WaitGroup, srv Service, appCancel context.CancelFunc) {
+func (s *App) startService(run *appRun, srv Service) {
+	ctx := run.ctx
 	// serveCtx 单独控制 server 何时停止，由下面的编排 goroutine 在"注销 + 排空"之后才取消，
 	// 而不是与注销同时发生——这样关闭顺序为：先注销 → 等客户端感知 → 再停 server。
 	// 用 WithoutCancel 保留父 ctx 的 value（logger/trace 等），但不跟随父 ctx 取消，
@@ -169,9 +190,9 @@ func (s *App) startService(ctx context.Context, wg *sync.WaitGroup, srv Service,
 	serveCtx, stopServe := context.WithCancel(context.WithoutCancel(ctx))
 
 	// 编排 goroutine：就绪后注册；shutdown 时按 注销 → 排空 → 停服 的顺序收尾。
-	wg.Add(1)
+	run.wg.Add(1)
 	go func(srv Service) {
-		defer wg.Done()
+		defer run.wg.Done()
 		defer stopServe() // 兜底：本 goroutine 任意路径退出都确保 server 被通知停止
 
 		// 等待就绪；就绪前若已开始关停则直接退出
@@ -185,6 +206,10 @@ func (s *App) startService(ctx context.Context, wg *sync.WaitGroup, srv Service,
 			}
 		}
 
+		if ctx.Err() != nil || serveCtx.Err() != nil {
+			return
+		}
+
 		// 注册（用 app ctx，使租约/keepalive 跟随应用生命周期）
 		var deregister func()
 		if v, ok := srv.(discover.Service); ok {
@@ -192,7 +217,7 @@ func (s *App) startService(ctx context.Context, wg *sync.WaitGroup, srv Service,
 			for _, r := range s.registry {
 				stop, err := discover.RegisterService(ctx, r, v)
 				if err != nil {
-					logger.Error("service registry.Register error", "error", err)
+					run.reportError(ctx, "service registry.Register error", err)
 					for _, st := range stops {
 						st()
 					}
@@ -208,6 +233,8 @@ func (s *App) startService(ctx context.Context, wg *sync.WaitGroup, srv Service,
 				}
 			}
 		}
+
+		run.pending.Add(-1)
 
 		// 等待关停触发：app 正常 shutdown，或 server 自行退出（崩溃/返回）
 		select {
@@ -233,20 +260,30 @@ func (s *App) startService(ctx context.Context, wg *sync.WaitGroup, srv Service,
 		stopServe()
 	}(srv)
 
-	// serve goroutine：运行服务；退出时触发 appCancel 让整个 app 进入 shutdown。
-	wg.Add(1)
+	// serve goroutine：运行服务；退出时调用 run.cancel 让整个 app 进入 shutdown。
+	run.wg.Add(1)
 	go func(srv Service) {
-		defer wg.Done()
-		defer appCancel()
+		defer run.wg.Done()
+		defer run.cancel()
 		defer stopServe()
 		if err := srv.Start(serveCtx); err != nil {
-			logger.Error("service start error", "error", err)
+			run.reportError(serveCtx, "service start error", err)
 		}
 	}(srv)
 }
 
+// Ready 表示应用已进入 Start 且尚未开始关停。服务可能仍在启动。
 func (s *App) Ready() bool {
-	return s.ready.Load() == 1
+	run := s.run.Load()
+	return run != nil && run.ctx.Err() == nil
+}
+
+// ServicesReady 在所有服务完成启动编排后返回 true，关停时返回 false。
+// 实现 ReadyNotifier 的服务须发出就绪信号。其他服务不等待监听。
+// 注册只等待注册函数返回，不等待后台注册成功或业务依赖健康。
+func (s *App) ServicesReady() bool {
+	run := s.run.Load()
+	return run != nil && run.pending.Load() == 0 && run.ctx.Err() == nil
 }
 
 func Go(f func()) {

@@ -58,6 +58,20 @@ OpenTelemetry 构造函数，也可以继续使用 `OTEL_EXPORTER_OTLP_*` 环境
 
 完整接入代码见 [OTLP/gRPC 示例](examples/observability/main.go)和 [OTLP/HTTP 指标示例](examples/webrtc-voice-room/main.go)。
 
+## [1.26.0] - 2026-12-31
+
+### Added
+
+- `pkg/game/questlog` 新增单轮 `Evaluate` 和自动结转的多轮 `EvaluateCycle`，支持外部进度试算和有序跨档记录。`Log.Snapshot`、`Restore`、`RestoreOwner` 支持保存与恢复任务状态，恢复不触发领取回调。
+- `pkg/foundation/period` 新增日、周、月日历窗口，支持指定时区和周起始日。
+- `App.ServicesReady()` 等待服务就绪和注册调用返回。启用 `WithServiceErrorPropagation(true)` 后，`App.Start` 在关停完成后返回首个服务或注册调用错误。
+- SSE 新增 `WithLazyStart()`、`WithBeforeStartErrorHandler` 和 `WithStreamErrorHandler`，支持首写前返回 HTTP 错误与流内错误处理。默认仍立即发送响应头。
+- `contrib/sqldb` 增加[事务内幂等回执](contrib/sqldb/example/receipt)和 [Outbox 中断重投测试](contrib/sqldb/example/outbox)。
+
+### Fixed
+
+- HTTP、gRPC、TCP 监听失败时不再关闭就绪通道，避免误注册。直接启动服务时需同时等待 `Start` 返回和 `Ready()` 信号。HTTP、gRPC 的 `Serve` 异常会传回服务的 `Start`。
+
 ## [1.8.0] - 2026-11-18
 
 ### Added

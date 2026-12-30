@@ -2,8 +2,7 @@
 // database/sql 事务拼出来,不需要额外框架/模块。
 //
 // 核心思想:在**业务事务的同一个 tx 里**顺带 INSERT 一行到 outbox 表(同事务 → 原子),
-// 之后由 relay 轮询发件箱、投给消息系统、投成功即删。进程在任何点崩溃都不会出现
-// "库改了但消息没发"或"消息发了但库回滚"。at-least-once:消费端需幂等。
+// 之后由 relay 投给消息系统、投成功即删。提交后中断可重试，删除前中断会重复投递。
 //
 // 这是**应用层模式**,不是库——下面 40 行 enqueue/relay 就是全部实现,照抄到你项目里改即可。
 // 生产化建议见文末 README 与本文注释。
@@ -20,6 +19,11 @@ import (
 
 	_ "modernc.org/sqlite" // 纯 Go sqlite 驱动(免 cgo)
 )
+
+const outboxSchema = `CREATE TABLE outbox (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		topic TEXT NOT NULL, msg_key TEXT, payload BLOB NOT NULL, headers TEXT,
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`
 
 // Message 是要发出去的消息(与具体 broker 无关)。
 type Message struct {
@@ -70,10 +74,18 @@ func relayOnce(ctx context.Context, db *sql.DB, pub Publisher, batch int) (int, 
 			rows.Close()
 			return 0, err
 		}
-		_ = json.Unmarshal(hdr, &it.msg.Headers)
+		if len(hdr) > 0 {
+			if err := json.Unmarshal(hdr, &it.msg.Headers); err != nil {
+				rows.Close()
+				return 0, err
+			}
+		}
 		items = append(items, it)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
 
 	sent := 0
 	for _, it := range items {
@@ -107,10 +119,7 @@ func main() {
 	db.SetMaxOpenConns(1) // :memory: 单连接,保证数据可见
 
 	mustExec(ctx, db, `CREATE TABLE accounts (id TEXT PRIMARY KEY, balance INT)`)
-	mustExec(ctx, db, `CREATE TABLE outbox (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		topic TEXT NOT NULL, msg_key TEXT, payload BLOB NOT NULL, headers TEXT,
-		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`)
+	mustExec(ctx, db, outboxSchema)
 	mustExec(ctx, db, `INSERT INTO accounts VALUES ('alice', 100), ('bob', 0)`)
 
 	// 1) 原子:转账 + 发件箱,同一事务提交。

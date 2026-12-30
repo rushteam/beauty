@@ -162,10 +162,6 @@ type Server struct {
 
 // Start 监听并服务,ctx 取消时优雅关停。满足 beauty.Service。
 func (s *Server) Start(ctx context.Context) error {
-	var readyOnce sync.Once
-	signalReady := func() { readyOnce.Do(func() { close(s.ready) }) }
-	defer signalReady()
-
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		return err
@@ -176,11 +172,13 @@ func (s *Server) Start(ctx context.Context) error {
 		ln = tls.NewListener(ln, s.tlsConfig)
 	}
 
-	signalReady()
+	close(s.ready)
 	logger.Info("tcp server serve", "addr", s.addr)
 
-	// accept 循环
+	// 关闭时先等 accept 循环退出，避免 connWg.Add 与 Wait 并发。
+	acceptDone := make(chan struct{})
 	go func() {
+		defer close(acceptDone)
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
@@ -209,6 +207,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	// 停止 Accept
 	_ = ln.Close()
+	<-acceptDone
 
 	// 等待活跃连接排空
 	done := make(chan struct{})

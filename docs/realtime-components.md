@@ -1535,6 +1535,65 @@ log.Reset("u1", "kill")        // 周期任务刷新
 - 四态:Locked(前置未完)→ InProgress → Achieved → Claimed;
 - 与 counter(窗口计数、会过期)区分:questlog 是"朝目标累加 + 领取状态机",进度不随时间减少。详见 `examples/questlog`。
 
+### 从外部进度计算多档达标
+
+需要先试算再提交时，直接调用 `Evaluate`。同一轮固定使用一组严格递增的正阈值，进度从零开始，只接受非负增量，并在末档封顶。
+
+```go
+targets := []int64{5, 10, 20}
+before := questlog.Cursor{Value: 4}
+after, crossed, err := questlog.Evaluate(targets, before, 8)
+// after.Value = 12，crossed = [{1 5} {2 10}]，err = nil
+```
+
+结果按阈值升序列出区间 `(before.Value, after.Value]` 内的档位，编号从 1 开始。
+输入无效时返回原进度、空结果和 `ErrThresholds`、`ErrProgress` 或 `ErrDelta`。
+
+`Evaluate` 不读写 `Log`，也不触发领取回调。应用负责保存规则版本，并在同一事务内写入事件回执、进度和各档达标记录。事务回滚后可从 4 重新试算。提交后若同一事件重投，应读取原回执，再从 12 加 8 会把进度错误地推至 20。
+
+### 保存与恢复 Log
+
+`log.Snapshot()` 导出全部 owner 的任务进度和领取状态，`log.Restore(snapshot)` 校验通过后一次替换全部状态。恢复单个 owner 用 `log.RestoreOwner(owner, states)`，其中 `states` 是先前 `log.List(owner)` 的完整结果。两种恢复都不会调用领取回调。
+
+```go
+data, err := json.Marshal(log.Snapshot())
+if err != nil {
+    return err
+}
+// 在使用同一版任务定义创建的另一个 Log 上恢复。
+var saved questlog.Snapshot[string]
+if err := json.Unmarshal(data, &saved); err != nil {
+    return err
+}
+return restored.Restore(saved)
+```
+
+任务 ID 需能通过 JSON 往返保持相等。任务定义、Meta 和回调由调用方重新提供。缺项、重复 ID、目标变化或状态矛盾返回 `ErrSnapshot`，原状态不变。全量恢复会覆盖快照之后的写入，应用应在接收新事件前完成恢复，并核对规则版本。
+
+### 累计上报与循环推进
+
+对非负累计上报值，取 `delta := max(reported-cur.Value, 0)`，再调用 `Evaluate(targets, cur, delta)`。末档为 12 时，依次收到 10、8、12，进度为 10、10、12。见[可运行示例](../pkg/game/questlog/cycle_test.go)。
+
+每轮规则相同、超额自动结转时，使用 `EvaluateCycle`。例如每轮阈值为 5 和 10，从 4 增加 22 后完成两轮，第三轮进度为 6。
+
+```go
+cur := questlog.CycleCursor{Value: 4}
+next, crossed, err := questlog.EvaluateCycle([]int64{5, 10}, cur, 22)
+if err != nil {
+    return err
+}
+for c := range crossed {
+    fmt.Println(c.Round, c.Stage, c.Threshold)
+}
+fmt.Println(next.Completed, next.Value) // 2 6
+```
+
+达到最后一档时立即完成一轮，恰好达标时本轮剩余进度为零。跨档记录按轮次、档位升序惰性生成，两者从 1 开始。极大增量可只读取新进度或提前结束遍历。轮次溢出返回 `ErrRoundOverflow`。若须显式开启下一轮，继续使用单轮 `Evaluate`，满足条件后由应用传入新的零值 `Cursor`。
+
+### 日历窗口
+
+`pkg/foundation/period` 根据输入时间的时区计算左闭右开区间 `[Start, End)`。先用 `at := eventTime.In(loc)` 指定时区，再调用 `period.Day(at)`、`period.Month(at)` 或 `week, err := period.Week(at, time.Monday)`。周起始日无效时返回 `period.ErrWeekday`。用 `week.Contains(t)` 判断时间归属。夏令时切换日可能有 23 或 25 小时。应用自行选择窗口并保存对应进度。
+
 ## 速查:pkg/game/leveling（经验 / 等级曲线)
 
 给当前经验加一笔,算出新等级/升了几级/级内进度。纯计算无状态。

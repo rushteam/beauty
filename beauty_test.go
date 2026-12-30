@@ -229,7 +229,7 @@ func TestGracefulShutdown_ReadyNotifier(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("service never became ready")
 	}
-	time.Sleep(5 * time.Millisecond) // 给注册 goroutine 时间执行
+	waitServicesReady(t, app)
 
 	if !reg.registered2.Load() {
 		t.Error("registry.Register not called after service became ready")
@@ -345,7 +345,7 @@ func TestGracefulShutdown_DeregisterBeforeStop(t *testing.T) {
 	done := make(chan struct{})
 	go func() { _ = app.Start(ctx); close(done) }()
 
-	waitReady(t, app)
+	waitServicesReady(t, app)
 	cancel() // 触发 shutdown
 
 	select {

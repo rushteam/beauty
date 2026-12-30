@@ -6,6 +6,21 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 Beauty is a Go 1.26 microservice framework. A tiny core (`beauty.New(...).Start(ctx)`) runs any number of services under one graceful lifecycle. Everything is "mechanisms, not policy": each `pkg/*` package solves one problem and stays out of business logic. Heavy/optional integrations (GORM, Kafka, LLM, WASM…) live under `contrib/` as separate modules you pull only when used.
 
+## Framework admission criteria
+
+Before adding a framework capability to core or `contrib/`, answer all four questions.
+
+1. Can you fully describe the capability without any business terminology?
+2. Can you test it independently of the application's data model?
+3. Can business rules change without requiring changes to the framework?
+4. Can existing mechanisms already solve the problem when combined?
+
+**Only consider adding the capability if the answers are yes, yes, yes, no, in that order.**
+
+- If any of the first three answers is no, keep the business logic in the application or a separate domain library.
+- If the fourth answer is yes, document how to combine the existing mechanisms and add examples as needed.
+- If an existing mechanism has a defect, fix it first and reassess any remaining gap.
+
 ## Module boundaries (important)
 
 The repo is **three independent Go modules** — respect the boundary or CI fails:

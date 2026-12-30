@@ -29,8 +29,8 @@ func Broadcast(b *stream.Broadcaster[Event], opts ...Option) http.HandlerFunc {
 //	    return rooms.Subscribe(r.Context(), r.PathValue("room"))
 //	}))
 //
-// subscribe 返回错误时以注释形式告知客户端后结束（此时响应头已发出）；
-// 需要按错误返回 4xx 的鉴权 / 参数校验应放在外层中间件。
+// subscribe 失败时默认发送注释。用 WithLazyStart 配合 WithBeforeStartErrorHandler
+// 可在订阅失败时返回 HTTP 错误。
 func Stream(subscribe func(r *http.Request) (<-chan Event, func(), error), opts ...Option) http.HandlerFunc {
 	return Handler(func(r *http.Request, sink Sink) error {
 		ch, cancel, err := subscribe(r)

@@ -3,7 +3,8 @@
 //
 // 覆盖:每日任务、成就、活动进度、新手引导、通行证(battle pass)。这类系统的共性是
 // "目标 + 进度 + 状态机(进行中→已达成→已领取)+ 依赖 + 重置",questlog 把它抽象成
-// 一个原语,业务只需定义任务与推进进度,状态流转和领取幂等由本包保证。
+// 一个原语,业务只需定义任务与推进进度,Log 在实例内维护状态流转和领取幂等。
+// 可用 Snapshot / Restore 保存和恢复状态。外部事务可直接调用 Evaluate 或 EvaluateCycle。
 //
 // 与相邻原语的区别:
 //   - counter 是"窗口内计数"(会过期、无目标/状态);questlog 是"朝目标累加 + 领取状态机",
@@ -251,7 +252,10 @@ func (l *Log[ID]) StateOf(owner string, id ID) (State[ID], bool) {
 func (l *Log[ID]) List(owner string) []State[ID] {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	op := l.ownerLocked(owner)
+	return l.listLocked(l.ownerLocked(owner))
+}
+
+func (l *Log[ID]) listLocked(op *ownerProg[ID]) []State[ID] {
 	out := make([]State[ID], 0, len(l.order))
 	for _, id := range l.order {
 		out = append(out, l.snapshotLocked(op, l.quests[id]))

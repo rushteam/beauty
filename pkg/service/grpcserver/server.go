@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/rushteam/beauty/pkg/middleware/recovery"
@@ -213,18 +212,20 @@ type Server struct {
 
 // Start ..
 func (s *Server) Start(ctx context.Context) error {
-	var readyOnce sync.Once
-	signalReady := func() { readyOnce.Do(func() { close(s.ready) }) }
-	defer signalReady()
-
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		return err
 	}
 	s.addr = ln.Addr().String() //确保随机端口时候 s.addr 值的正确性
-	signalReady()
+	return s.serve(ctx, ln)
+}
+
+func (s *Server) serve(ctx context.Context, ln net.Listener) error {
+	close(s.ready)
 
 	// 如果启用了自动服务发现
+	regCtx, cancelRegistrations := context.WithCancel(ctx)
+	defer cancelRegistrations()
 	var waitRegistrations func()
 	if s.autoDiscover && s.serviceDiscovery == nil && s.sdRegistries != nil {
 		s.serviceDiscovery = NewServiceDiscovery(s.Server, s.sdRegistries, s.sdOpts...)
@@ -233,7 +234,7 @@ func (s *Server) Start(ctx context.Context) error {
 		if err := s.serviceDiscovery.DiscoverServices(s.addr, s.metadata); err != nil {
 			logger.Error("service discovery failed", "error", err)
 		} else {
-			wait, err := s.serviceDiscovery.RegisterAllServices(ctx)
+			wait, err := s.serviceDiscovery.RegisterAllServices(regCtx)
 			if err != nil {
 				logger.Error("register discovered services failed", "error", err)
 			} else {
@@ -242,13 +243,21 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 	}
 
+	serveDone := make(chan struct{})
+	var serveErr error
 	go func() {
+		defer close(serveDone)
 		logger.Info("grpc server serve", "addr", s.addr)
-		if err := s.Server.Serve(ln); err != nil && err != grpc.ErrServerStopped {
-			logger.Error("grpc server serve failed", "error", err)
+		serveErr = s.Server.Serve(ln)
+		if serveErr == grpc.ErrServerStopped {
+			serveErr = nil
 		}
 	}()
-	<-ctx.Done()
+	select {
+	case <-serveDone:
+	case <-ctx.Done():
+	}
+	cancelRegistrations()
 	logger.Info("grpc server stopping...")
 	s.healthServer.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
 	if waitRegistrations != nil {
@@ -267,8 +276,9 @@ func (s *Server) Start(ctx context.Context) error {
 		s.Server.Stop()
 		<-stopped
 	}
+	<-serveDone
 	logger.Info("grpc server stopped")
-	return nil
+	return serveErr
 }
 
 func (s *Server) Ready() <-chan struct{} {

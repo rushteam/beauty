@@ -1,5 +1,5 @@
 // Package txn 提供跨域事务协调:让 wallet/storage/notification 等域包
-// 在一个逻辑事务边界内原子提交或全部回滚。
+// 先准备所有参与者，再按顺序提交。部分提交失败需要调用方补偿。
 //
 // 背景:beauty 各域包(wallet/storage/account)各自管理状态,但应用常需
 // "原子地:扣钱包 + 写存档 + 发通知"——任一步失败,前面已改的要回滚。
@@ -14,19 +14,19 @@
 //	walletStage := wallet.NewStaging()        // 域包提供 staging 视图(见下)
 //	storageStage := storage.NewStaging()
 //	coord := txn.New()
-//	coord.Enlist("wallet", walletStage, walletStage.Commit, walletStage.Rollback)
-//	coord.Enlist("storage", storageStage, storageStage.Commit, storageStage.Rollback)
-//	err := coord.Run(func() error {
+//	coord.Enlist("wallet", walletStage)
+//	coord.Enlist("storage", storageStage)
+//	err := coord.Run(ctx, func() error {
 //	    // 在 staging 视图上操作,不直接改主库
 //	    if _, _, err := walletStage.Apply(...); err != nil { return err }
 //	    if err := storageStage.Set(...); err != nil { return err }
 //	    return nil
 //	})
-//	// Run 返回 nil → 已 Commit;返回 err → 已 Rollback。
+//	// Run 返回 nil → 已 Commit;返回 err → 检查回滚或部分提交错误。
 //
 // 域包如何提供 staging:实现 Participant 接口即可。最简形式是"先在副本上操作,
 // Commit 时把副本 swap 到主库,Rollback 时丢弃副本"。本包不规定 staging 实现,
-// 只协调 Prepare/Commit/Rollback 的调用顺序与原子性。
+// 只协调 Prepare/Commit/Rollback 的调用顺序。
 //
 // 并发安全:一个 Coordinator 一次只 Run 一个事务(内部加锁);多次 Run 串行。
 // Prepare/Commit/Rollback 的错误会被收集,任一 Commit 失败后续 Commit 仍执行
@@ -45,6 +45,7 @@ import (
 	"sync"
 
 	"github.com/rushteam/beauty/pkg/foundation/safe"
+	"github.com/rushteam/beauty/pkg/foundation/signals"
 )
 
 // Participant 一个参与协调的域。三阶段:
@@ -145,7 +146,7 @@ func (c *Coordinator) OnCommit(fn func(ctx context.Context) error) {
 //     (best-effort,避免部分提交导致不一致),最终返回聚合错误。
 //
 // 返回 nil 表示事务提交成功;返回 error 表示已 Rollback 或部分提交失败。
-func (c *Coordinator) Run(ctx context.Context, body func() error) error {
+func (c *Coordinator) Run(ctx context.Context, body func() error) (err error) {
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
 	c.mu.Lock()
@@ -164,55 +165,78 @@ func (c *Coordinator) Run(ctx context.Context, body func() error) error {
 	}
 
 	prepared := make([]namedParticipant, 0, len(participants))
-	// 阶段 1:Prepare(顺序)。
+	committing, committed := false, false
+	defer func() {
+		// Prepare 或 body panic 时也执行清理，原 panic 继续传播。
+		if !committing {
+			if rollbackErr := rollbackAll(ctx, prepared); rollbackErr != nil {
+				err = errors.Join(err, rollbackErr)
+			}
+		}
+		hooks := drainHooks()
+		if committed {
+			runHooks(ctx, hooks)
+		}
+	}()
+
 	for _, np := range participants {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := np.p.Prepare(ctx); err != nil {
-			// 回滚已 Prepare 的(逆序);清空钩子(失败不触发)。
-			rollbackAll(ctx, prepared)
-			_ = drainHooks()
 			return fmt.Errorf("txn: prepare %s: %w", np.name, err)
 		}
 		prepared = append(prepared, np)
 	}
-	// 阶段 1.5:body(在 staging 上操作)。body 内可继续 OnCommit 注册钩子。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := body(); err != nil {
-		rollbackAll(ctx, prepared)
-		_ = drainHooks()
 		return fmt.Errorf("txn: body: %w", err)
 	}
-	// 阶段 2:Commit(顺序,best-effort)。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// 提交开始后不能假设所有参与者都可回滚。继续尝试其余提交并聚合失败。
+	committing = true
 	var commitErrs []error
 	for _, np := range prepared {
-		if err := np.p.Commit(ctx); err != nil {
+		if err := safe.Run(func() error { return np.p.Commit(ctx) }); err != nil {
 			commitErrs = append(commitErrs, fmt.Errorf("commit %s: %w", np.name, err))
 		}
 	}
 	if len(commitErrs) > 0 {
-		// 有 Commit 失败:不触发 post-commit 钩子(部分提交已发生,调用方做补偿)。
-		_ = drainHooks()
 		return fmt.Errorf("txn: %d commit(s) failed: %w", len(commitErrs), errors.Join(commitErrs...))
 	}
-	// 全部 Commit 成功:异步触发 post-commit 钩子(body 内注册的也包含)。
-	runHooks(ctx, drainHooks())
+	committed = true
 	return nil
 }
 
-// rollbackAll 逆序回滚已 Prepare 的 Participant(best-effort,错误只记日志式收集)。
-func rollbackAll(ctx context.Context, prepared []namedParticipant) {
-	for i := len(prepared) - 1; i >= 0; i-- {
-		_ = prepared[i].p.Rollback(ctx)
+func rollbackAll(ctx context.Context, prepared []namedParticipant) error {
+	if len(prepared) == 0 {
+		return nil
 	}
+	cleanup, cancel := signals.DetachTimeout(ctx, 0)
+	defer cancel()
+	var errs []error
+	for i := len(prepared) - 1; i >= 0; i-- {
+		np := prepared[i]
+		if err := safe.Run(func() error { return np.p.Rollback(cleanup) }); err != nil {
+			errs = append(errs, fmt.Errorf("rollback %s: %w", np.name, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
-// runHooks 异步执行 post-commit 钩子。派生自 ctx 的子 ctx(WithoutCancel):
-// 请求 ctx 取消不应立即杀死钩子——副作用应在提交后跑完。每个钩子独立 goroutine,
-// panic 被恢复。错误忽略(已是 best-effort 副作用,调用方不关心其失败)。
-func runHooks(ctx context.Context, hooks []func(ctx context.Context) error) {
+func runHooks(ctx context.Context, hooks []func(context.Context) error) {
 	if len(hooks) == 0 {
 		return
 	}
 	taskCtx := context.WithoutCancel(ctx)
-	for _, fn := range hooks {
-		safe.Go(func() { _ = fn(taskCtx) }, nil)
-	}
+	go func() {
+		for _, fn := range hooks {
+			_ = safe.Run(func() error { return fn(taskCtx) })
+		}
+	}()
 }

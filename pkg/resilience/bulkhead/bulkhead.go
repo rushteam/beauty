@@ -66,21 +66,29 @@ func New(maxConcurrent int, opts ...Option) *Bulkhead {
 // Acquire 获取一个并发槽位,返回释放函数。并发已满时:若等待队列有空位则阻塞等待
 // (受 ctx、maxWait 约束),否则立即返回 ErrFull。务必在拿到槽位后 defer release()。
 func (b *Bulkhead) Acquire(ctx context.Context) (release func(), err error) {
+	if err := ctx.Err(); err != nil {
+		b.rejected.Add(1)
+		return nil, err
+	}
 	// 快速路径:有空位直接拿。
 	select {
 	case b.slots <- struct{}{}:
-		b.inFlight.Add(1)
-		return b.releaser(), nil
+		return b.acquired(ctx)
 	default:
 	}
 
 	// 并发已满:判断是否允许排队。
-	if b.maxQueue <= 0 || int(b.waiting.Load()) >= b.maxQueue {
-		b.rejected.Add(1)
-		return nil, ErrFull
+	// 检查和入队必须是同一个原子操作，避免并发请求同时占用最后一个排队位置。
+	for {
+		n := b.waiting.Load()
+		if n >= int64(b.maxQueue) {
+			b.rejected.Add(1)
+			return nil, ErrFull
+		}
+		if b.waiting.CompareAndSwap(n, n+1) {
+			break
+		}
 	}
-
-	b.waiting.Add(1)
 	defer b.waiting.Add(-1)
 
 	var timeout <-chan time.Time
@@ -92,8 +100,7 @@ func (b *Bulkhead) Acquire(ctx context.Context) (release func(), err error) {
 
 	select {
 	case b.slots <- struct{}{}:
-		b.inFlight.Add(1)
-		return b.releaser(), nil
+		return b.acquired(ctx)
 	case <-ctx.Done():
 		b.rejected.Add(1)
 		return nil, ctx.Err()
@@ -101,6 +108,17 @@ func (b *Bulkhead) Acquire(ctx context.Context) (release func(), err error) {
 		b.rejected.Add(1)
 		return nil, ErrAcquireTimeout
 	}
+}
+
+// 取消与槽位同时可用时，归还已经拿到的槽位。
+func (b *Bulkhead) acquired(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		<-b.slots
+		b.rejected.Add(1)
+		return nil, err
+	}
+	b.inFlight.Add(1)
+	return b.releaser(), nil
 }
 
 // releaser 返回一个幂等的释放函数。

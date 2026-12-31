@@ -222,3 +222,36 @@ func TestStoreConcurrentSetNXAndIncr(t *testing.T) {
 		t.Fatalf("incr total = %d, %v, %v", got, ok, err)
 	}
 }
+
+func TestConditionalWriteChecksIndex(t *testing.T) {
+	ctx := t.Context()
+	kv := newMemKV()
+	s := newStore(kv, WithStoreKeyPrefix("test/"))
+	for _, remove := range []bool{false, true} {
+		if err := s.Set(ctx, "k", []byte("old"), time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		kv.afterGet = func(key string) {
+			kv.afterGet = nil
+			if err := s.Set(ctx, "k", []byte("new"), time.Minute); err != nil {
+				t.Error(err)
+			}
+		}
+		var ok bool
+		var err error
+		if remove {
+			ok, err = s.CompareAndDelete(ctx, "k", []byte("old"))
+		} else {
+			ok, err = s.CompareAndSwap(ctx, "k", []byte("old"), []byte("wrong"), 0)
+		}
+		if ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		if ok, err := s.CompareAndSwap(ctx, "k", []byte("new"), []byte("done"), time.Minute); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		if ok, err := s.CompareAndDelete(ctx, "k", []byte("done")); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+}

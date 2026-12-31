@@ -312,3 +312,30 @@ func TestBreaker_OnChangeCallbackPanicRecovered(t *testing.T) {
 		t.Fatalf("state = %v, want open", b.State())
 	}
 }
+
+func TestStaleHalfOpenResultDoesNotFreeSlot(t *testing.T) {
+	b := New(WithHalfOpenMax(1))
+	b.state = StateHalfOpen
+	b.epoch = 2
+	b.halfInflight = 1
+	b.recordHalfOpen(nil, 1)
+	if err := b.Do(func() error { return nil }); err != ErrCircuitOpen {
+		t.Errorf("unexpected probe: %v", err)
+	}
+}
+
+func TestPanicDoesNotLeakProbe(t *testing.T) {
+	b := New(WithHalfOpenMax(1))
+	b.state = StateHalfOpen
+	func() {
+		defer func() {
+			if recover() != "probe" {
+				t.Error("panic not propagated")
+			}
+		}()
+		_ = b.Do(func() error { panic("probe") })
+	}()
+	if b.State() != StateOpen || b.halfInflight != 0 {
+		t.Fatalf("state=%v inflight=%d", b.State(), b.halfInflight)
+	}
+}

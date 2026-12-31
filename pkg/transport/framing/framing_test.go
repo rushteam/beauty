@@ -155,3 +155,12 @@ func TestConcurrentWriter(t *testing.T) {
 		}
 	}
 }
+
+type shortWriter struct{}
+
+func (shortWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+func TestShortWrite(t *testing.T) {
+	if err := New().WriteFrame(shortWriter{}, []byte("data")); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatal(err)
+	}
+}

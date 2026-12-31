@@ -12,6 +12,12 @@ XGo 是一个功能完整、安全可靠的 Go 协程池实现，提供了三种
 - 🔄 **上下文控制**：完整的 context.Context 支持
 - 🔒 **优雅关闭**：支持优雅关闭和超时关闭
 
+## 取消与关闭
+
+- `WaitGroup.GoWithContext` 跳过执行前已取消的任务，`Wait` 仍会结束。
+- `ErrorGroup.Wait` 返回首个错误。任务在执行前取消时返回上下文错误，任务 panic 或调用 `runtime.Goexit` 时记录 `ErrTaskAborted`。panic 仍交给池的异常处理函数。
+- `Close` 停止接收新任务，等待已接收的任务完成。向已关闭的池提交错误组任务会得到 `ErrPoolClosed`。`CloseWithTimeout` 超时后，正在执行的任务仍需自行退出。
+
 ## 快速开始
 
 ### 基本使用

@@ -15,9 +15,10 @@ const shutdownTimeout = 30 * time.Second
 // Shutdown with first signal, second signal exit directly
 func NotifyShutdownContext(ctx context.Context, f func()) context.Context {
 	ctx, cancel := context.WithCancel(ctx)
+	// 在返回给启动方之前完成订阅，避免启动钩子运行期间丢失关停信号。
+	c := make(chan os.Signal, 2)
+	signal.Notify(c, shutdownSignals...)
 	go func() {
-		c := make(chan os.Signal, 2)
-		signal.Notify(c, shutdownSignals...)
 		defer signal.Stop(c)
 		select {
 		case <-ctx.Done():

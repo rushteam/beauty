@@ -122,3 +122,28 @@ func TestIntegration_Store_Expiry(t *testing.T) {
 		t.Fatalf("key should expire: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestIntegration_ConditionalStore(t *testing.T) {
+	ctx := t.Context()
+	s := beautyetcd.NewStore(newClient(t), beautyetcd.WithStoreKeyPrefix("beauty-test/guard/"))
+	k := "k-" + time.Now().Format("150405.000000000")
+	defer s.Delete(ctx, k)
+	if ok, err := s.CompareAndSwap(ctx, k, nil, []byte("wrong"), 0); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if err := s.Set(ctx, k, []byte("new"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.CompareAndSwap(ctx, k, []byte("old"), []byte("wrong"), time.Minute); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := s.CompareAndDelete(ctx, k, []byte("old")); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := s.CompareAndSwap(ctx, k, []byte("new"), []byte("done"), time.Minute); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := s.CompareAndDelete(ctx, k, []byte("done")); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+}

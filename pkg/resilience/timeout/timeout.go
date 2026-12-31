@@ -58,6 +58,11 @@ func DoValue[T any](ctx context.Context, d time.Duration, fn func(ctx context.Co
 	ctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
 
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, timeoutError(err)
+	}
+
 	type result struct {
 		val T
 		err error
@@ -67,22 +72,30 @@ func DoValue[T any](ctx context.Context, d time.Duration, fn func(ctx context.Co
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				var zero T
 				ch <- result{zero, &PanicError{Value: r}}
 			}
 		}()
+		if ctx.Err() != nil {
+			return
+		}
 		v, err := fn(ctx)
 		ch <- result{v, err}
 	}()
 
 	select {
 	case res := <-ch:
+		if err := ctx.Err(); err != nil {
+			return zero, timeoutError(err)
+		}
 		return res.val, res.err
 	case <-ctx.Done():
-		var zero T
-		if ctx.Err() == context.DeadlineExceeded {
-			return zero, ErrTimeout
-		}
-		return zero, ctx.Err()
+		return zero, timeoutError(ctx.Err())
 	}
+}
+
+func timeoutError(err error) error {
+	if err == context.DeadlineExceeded {
+		return ErrTimeout
+	}
+	return err
 }

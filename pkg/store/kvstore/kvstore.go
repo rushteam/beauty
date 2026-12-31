@@ -18,6 +18,7 @@ package kvstore
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -82,10 +83,13 @@ func (m *Memory) alive(e *entry, now int64) bool {
 }
 
 // Incr 实现 Store。
-func (m *Memory) Incr(_ context.Context, key string, delta int64, ttl time.Duration) (int64, error) {
-	now := time.Now().UnixNano()
+func (m *Memory) Incr(ctx context.Context, key string, delta int64, ttl time.Duration) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	now := time.Now().UnixNano()
 	e, ok := m.items[key]
 	if !ok || !m.alive(e, now) {
 		exp := int64(0)
@@ -95,31 +99,50 @@ func (m *Memory) Incr(_ context.Context, key string, delta int64, ttl time.Durat
 		e = &entry{isNum: true, num: 0, expiry: exp}
 		m.items[key] = e
 	}
-	e.isNum = true
+	if !e.isNum {
+		n, err := strconv.ParseInt(string(e.val), 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		e.isNum, e.num, e.val = true, n, nil
+	}
 	e.num += delta
 	return e.num, nil
 }
 
 // GetInt 实现 Store。
-func (m *Memory) GetInt(_ context.Context, key string) (int64, bool, error) {
-	now := time.Now().UnixNano()
+func (m *Memory) GetInt(ctx context.Context, key string) (int64, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	now := time.Now().UnixNano()
 	e, ok := m.items[key]
 	if !ok || !m.alive(e, now) {
 		return 0, false, nil
+	}
+	if !e.isNum {
+		n, err := strconv.ParseInt(string(e.val), 10, 64)
+		return n, err == nil, err
 	}
 	return e.num, true, nil
 }
 
 // Get 实现 Store。
-func (m *Memory) Get(_ context.Context, key string) ([]byte, bool, error) {
-	now := time.Now().UnixNano()
+func (m *Memory) Get(ctx context.Context, key string) ([]byte, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	now := time.Now().UnixNano()
 	e, ok := m.items[key]
 	if !ok || !m.alive(e, now) {
 		return nil, false, nil
+	}
+	if e.isNum {
+		return strconv.AppendInt(nil, e.num, 10), true, nil
 	}
 	cp := make([]byte, len(e.val))
 	copy(cp, e.val)
@@ -127,25 +150,30 @@ func (m *Memory) Get(_ context.Context, key string) ([]byte, bool, error) {
 }
 
 // Set 实现 Store。
-func (m *Memory) Set(_ context.Context, key string, val []byte, ttl time.Duration) error {
-	now := time.Now().UnixNano()
-	exp := int64(0)
-	if ttl > 0 {
-		exp = now + int64(ttl)
-	}
+func (m *Memory) Set(ctx context.Context, key string, val []byte, ttl time.Duration) error {
 	cp := make([]byte, len(val))
 	copy(cp, val)
 	m.mu.Lock()
-	m.items[key] = &entry{val: cp, expiry: exp}
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	e := &entry{val: cp}
+	if ttl > 0 {
+		e.expiry = time.Now().Add(ttl).UnixNano()
+	}
+	m.items[key] = e
 	return nil
 }
 
 // SetNX 实现 Store。
-func (m *Memory) SetNX(_ context.Context, key string, val []byte, ttl time.Duration) (bool, error) {
-	now := time.Now().UnixNano()
+func (m *Memory) SetNX(ctx context.Context, key string, val []byte, ttl time.Duration) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	now := time.Now().UnixNano()
 	if e, ok := m.items[key]; ok && m.alive(e, now) {
 		return false, nil
 	}
@@ -160,10 +188,13 @@ func (m *Memory) SetNX(_ context.Context, key string, val []byte, ttl time.Durat
 }
 
 // TTL 实现 Store。
-func (m *Memory) TTL(_ context.Context, key string) (time.Duration, bool, error) {
-	now := time.Now().UnixNano()
+func (m *Memory) TTL(ctx context.Context, key string) (time.Duration, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	now := time.Now().UnixNano()
 	e, ok := m.items[key]
 	if !ok || !m.alive(e, now) {
 		return 0, false, nil
@@ -175,10 +206,13 @@ func (m *Memory) TTL(_ context.Context, key string) (time.Duration, bool, error)
 }
 
 // Delete 实现 Store。
-func (m *Memory) Delete(_ context.Context, key string) error {
+func (m *Memory) Delete(ctx context.Context, key string) error {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	delete(m.items, key)
-	m.mu.Unlock()
 	return nil
 }
 

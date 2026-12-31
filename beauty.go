@@ -77,7 +77,9 @@ func WithComponent(c core.Component) Option {
 		cancel := c.Init()
 		logger.Info(fmt.Sprintf("component %s inited", c.Name()))
 		app.Hook(EventAfterRun, func(app *App) {
-			defer cancel()
+			if cancel != nil {
+				defer cancel()
+			}
 			logger.Info(fmt.Sprintf("component %s stopping...", c.Name()))
 		})
 	}
@@ -147,8 +149,29 @@ type appRun struct {
 	err     error
 }
 
+// 仅忽略由正常关停产生的取消。Join 中独立的清理错误仍需上报。
+func onlyCancellation(err, cause error) bool {
+	if cause == nil {
+		return false
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		children := e.Unwrap()
+		for _, child := range children {
+			if !onlyCancellation(child, cause) {
+				return false
+			}
+		}
+		return len(children) > 0
+	case interface{ Unwrap() error }:
+		return onlyCancellation(e.Unwrap(), cause)
+	default:
+		return errors.Is(err, cause)
+	}
+}
+
 func (r *appRun) reportError(ctx context.Context, message string, err error) {
-	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+	if onlyCancellation(err, ctx.Err()) {
 		return
 	}
 	r.errOnce.Do(func() { r.err = err })
@@ -161,15 +184,18 @@ func (s *App) Start(ctx context.Context) error {
 	defer cancel()
 	run := &appRun{ctx: ctx, cancel: cancel}
 	run.pending.Store(int64(len(s.services)))
+	// 在发布 Ready 前决定是否启动。调用前已取消只清理组件；发布后取消仍走完整停机流程。
+	start := ctx.Err() == nil
 	if !s.run.CompareAndSwap(nil, run) {
 		return nil
 	}
 	defer s.run.Store(nil)
-	signals.NotifyShutdownContext(ctx, cancel)
-	s.runHooks(EventBeforeRun)
-
-	for _, srv := range s.services {
-		s.startService(run, srv)
+	if start {
+		signals.NotifyShutdownContext(ctx, cancel)
+		s.runHooks(EventBeforeRun)
+		for _, srv := range s.services {
+			s.startService(run, srv)
+		}
 	}
 	<-ctx.Done()
 	run.wg.Wait()
@@ -210,54 +236,44 @@ func (s *App) startService(run *appRun, srv Service) {
 			return
 		}
 
-		// 注册（用 app ctx，使租约/keepalive 跟随应用生命周期）
-		var deregister func()
-		if v, ok := srv.(discover.Service); ok {
-			stops := make([]func(), 0, len(s.registry))
-			for _, r := range s.registry {
-				stop, err := discover.RegisterService(ctx, r, v)
-				if err != nil {
-					run.reportError(ctx, "service registry.Register error", err)
-					for _, st := range stops {
-						st()
-					}
-					return
-				}
-				stops = append(stops, stop)
+		// 所有退出路径共享注销与排空，包含仅部分注册中心成功的情况。
+		var stops []context.CancelFunc
+		defer func() {
+			if len(stops) == 0 {
+				return
 			}
-			if len(stops) > 0 {
-				deregister = func() {
-					for _, st := range stops {
-						st()
-					}
-				}
+			for _, stop := range stops {
+				stop()
 			}
-		}
-
-		run.pending.Add(-1)
-
-		// 等待关停触发：app 正常 shutdown，或 server 自行退出（崩溃/返回）
-		select {
-		case <-ctx.Done():
-		case <-serveCtx.Done():
-			// server 已先退出，直接注销返回，无需排空
-			if deregister != nil {
-				deregister()
-			}
-			return
-		}
-
-		// 正常 shutdown：先注销，给客户端/LB 留出感知窗口，再停 server
-		if deregister != nil {
-			deregister()
 			if s.drainDelay > 0 && serveCtx.Err() == nil {
 				select {
 				case <-time.After(s.drainDelay):
 				case <-serveCtx.Done():
 				}
 			}
+		}()
+		if v, ok := srv.(discover.Service); ok {
+			for _, r := range s.registry {
+				if ctx.Err() != nil || serveCtx.Err() != nil {
+					return
+				}
+				stop, err := discover.RegisterService(ctx, r, v)
+				if err != nil {
+					run.reportError(ctx, "service registry.Register error", err)
+					// 其他服务也需要收到停机信号，不能等本服务清理完成才取消。
+					run.cancel()
+					return
+				}
+				if stop != nil {
+					stops = append(stops, stop)
+				}
+			}
 		}
-		stopServe()
+		run.pending.Add(-1)
+		select {
+		case <-ctx.Done():
+		case <-serveCtx.Done():
+		}
 	}(srv)
 
 	// serve goroutine：运行服务；退出时调用 run.cancel 让整个 app 进入 shutdown。

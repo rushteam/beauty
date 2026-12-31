@@ -3,6 +3,7 @@ package xgo
 import (
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"runtime/debug"
@@ -43,45 +44,22 @@ type WaitGroup struct {
 
 // Go 提交任务到协程池并加入等待组
 func (w *WaitGroup) Go(f func()) {
-	if atomic.LoadInt32(&w.pool.closed) == 1 {
-		logger.Error("cannot submit task to closed worker pool")
-		return
-	}
-
 	w.wg.Add(1)
-	task := &Task{
-		fn: func() {
-			defer w.wg.Done()
-			f()
-		},
-	}
-
-	w.pool.addTask(task)
-	if (w.pool.taskNum() >= w.pool.scaleThreshold && w.pool.Workers() < atomic.LoadInt32(&w.pool.cap)) || w.pool.Workers() == 0 {
-		w.pool.run()
+	if !w.pool.addTask(&Task{fn: func() {
+		defer w.wg.Done()
+		f()
+	}}) {
+		w.wg.Done()
 	}
 }
 
-// GoWithContext 提交带上下文的任务到协程池并加入等待组
-func (w *WaitGroup) GoWithContext(ctx context.Context, f func(ctx context.Context)) {
-	if atomic.LoadInt32(&w.pool.closed) == 1 {
-		logger.Error("cannot submit task to closed worker pool")
-		return
-	}
-
-	w.wg.Add(1)
-	task := &Task{
-		fn: func() {
-			defer w.wg.Done()
+// GoWithContext 跳过已取消的任务，仍然结清等待计数。
+func (w *WaitGroup) GoWithContext(ctx context.Context, f func(context.Context)) {
+	w.Go(func() {
+		if ctx.Err() == nil {
 			f(ctx)
-		},
-		ctx: ctx,
-	}
-
-	w.pool.addTask(task)
-	if (w.pool.taskNum() >= w.pool.scaleThreshold && w.pool.Workers() < atomic.LoadInt32(&w.pool.cap)) || w.pool.Workers() == 0 {
-		w.pool.run()
-	}
+		}
+	})
 }
 
 // Wait 等待所有任务完成
@@ -111,91 +89,63 @@ type ErrorGroup struct {
 	errMu   sync.RWMutex
 }
 
-// Go 提交任务到协程池并加入错误组
-func (eg *ErrorGroup) Go(f func() error) {
-	if atomic.LoadInt32(&eg.pool.closed) == 1 {
-		logger.Error("cannot submit task to closed worker pool")
+var (
+	ErrPoolClosed  = errors.New("xgo: worker pool closed")
+	ErrTaskAborted = errors.New("xgo: task aborted")
+)
+
+func (eg *ErrorGroup) report(err error) {
+	if err == nil {
 		return
 	}
+	eg.errOnce.Do(func() {
+		eg.errMu.Lock()
+		eg.err = err
+		eg.errMu.Unlock()
+		if eg.cancel != nil {
+			eg.cancel()
+		}
+	})
+}
 
+// Go 提交任务到错误组。取消、拒绝、异常退出均会结束这一次等待。
+func (eg *ErrorGroup) Go(f func() error) {
 	eg.wg.Add(1)
-	task := &Task{
-		fn: func() {
-			defer eg.wg.Done()
-
-			if err := f(); err != nil {
-				eg.errOnce.Do(func() {
-					eg.errMu.Lock()
-					eg.err = err
-					eg.errMu.Unlock()
-
-					// 取消其他任务
-					if eg.cancel != nil {
-						eg.cancel()
-					}
-				})
-			}
-		},
-		ctx: eg.ctx,
-	}
-
-	eg.pool.addTask(task)
-	if (eg.pool.taskNum() >= eg.pool.scaleThreshold && eg.pool.Workers() < atomic.LoadInt32(&eg.pool.cap)) || eg.pool.Workers() == 0 {
-		eg.pool.run()
+	task := &Task{fn: func() {
+		defer eg.wg.Done()
+		if eg.ctx != nil && eg.ctx.Err() != nil {
+			eg.report(eg.ctx.Err())
+			return
+		}
+		// 让池的 panicHandler 继续处理异常，同时避免 Wait 报告成功。
+		err := ErrTaskAborted
+		defer func() { eg.report(err) }()
+		err = f()
+	}}
+	if !eg.pool.addTask(task) {
+		eg.report(ErrPoolClosed)
+		eg.wg.Done()
 	}
 }
 
-// GoWithContext 提交带上下文的任务到协程池并加入错误组
-func (eg *ErrorGroup) GoWithContext(ctx context.Context, f func(ctx context.Context) error) {
-	if atomic.LoadInt32(&eg.pool.closed) == 1 {
-		logger.Error("cannot submit task to closed worker pool")
-		return
-	}
-
-	// 合并上下文：任意一个取消都取消 mergedCtx
-	mergedCtx := ctx
-	var cancel context.CancelFunc
-	if eg.ctx != nil {
-		mergedCtx, cancel = context.WithCancel(ctx)
-
-		// 监控 eg.ctx，若被取消则同步取消 mergedCtx；不加入 wg，任务结束时 defer cancel() 会让它自然退出
-		go func() {
-			select {
-			case <-eg.ctx.Done():
-				cancel()
-			case <-mergedCtx.Done():
-				// mergedCtx 已取消（任务结束或 ctx 取消），直接退出
-			}
-		}()
-	}
-
-	eg.wg.Add(1)
-	task := &Task{
-		fn: func() {
-			defer eg.wg.Done()
-			if cancel != nil {
-				defer cancel() // 任务结束时取消 mergedCtx，让监控 goroutine 退出
-			}
-
-			if err := f(mergedCtx); err != nil {
-				eg.errOnce.Do(func() {
-					eg.errMu.Lock()
-					eg.err = err
-					eg.errMu.Unlock()
-
-					if eg.cancel != nil {
-						eg.cancel()
-					}
-				})
-			}
-		},
-		ctx: mergedCtx,
-	}
-
-	eg.pool.addTask(task)
-	if (eg.pool.taskNum() >= eg.pool.scaleThreshold && eg.pool.Workers() < atomic.LoadInt32(&eg.pool.cap)) || eg.pool.Workers() == 0 {
-		eg.pool.run()
-	}
+// GoWithContext 在开始执行时合并调用者和错误组的取消信号。
+func (eg *ErrorGroup) GoWithContext(ctx context.Context, f func(context.Context) error) {
+	eg.Go(func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if eg.ctx == nil {
+			return f(ctx)
+		}
+		merged, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(eg.ctx, cancel)
+		defer stop()
+		if err := eg.ctx.Err(); err != nil {
+			return err
+		}
+		return f(merged)
+	})
 }
 
 // Wait 等待所有任务完成并返回第一个错误
@@ -223,17 +173,15 @@ type wokerpool struct {
 	cap            int32
 	scaleThreshold int
 	workerNum      int32
-	closed         int32 // 0: 运行中, 1: 已关闭
+	closed         bool // 与提交任务、启动 worker 共用 taskLock
 
 	taskLock sync.RWMutex
 	tasks    *list.List
-	taskCh   chan struct{} // signals workers that a new task is available
+	ready    *sync.Cond
 
 	panicHandler func(taskName string, panicValue any, stack []byte)
 
-	// 用于优雅关闭
-	closeCh chan struct{}
-	wg      sync.WaitGroup // 等待所有 worker 完成
+	wg sync.WaitGroup // 等待所有 worker 完成
 }
 
 func WithSetCap(cap int32) Option {
@@ -263,10 +211,9 @@ func New(opts ...Option) Pool {
 		cap:            math.MaxInt32,
 		scaleThreshold: 1,
 		tasks:          new(list.List),
-		taskCh:         make(chan struct{}, 1),
-		closeCh:        make(chan struct{}),
 	}
 	// 默认的 panic 处理函数
+	p.ready = sync.NewCond(&p.taskLock)
 	p.panicHandler = func(taskName string, panicValue any, stack []byte) {
 		if taskName != "" {
 			logger.Error("panic in worker pool task", "task", taskName, "panic", panicValue, "stack", string(stack))
@@ -281,19 +228,7 @@ func New(opts ...Option) Pool {
 }
 
 func (p *wokerpool) Go(f func()) {
-	if atomic.LoadInt32(&p.closed) == 1 {
-		logger.Error("cannot submit task to closed worker pool")
-		return
-	}
-
-	task := &Task{
-		fn: f,
-	}
-
-	p.addTask(task)
-	if (p.taskNum() >= p.scaleThreshold && p.Workers() < atomic.LoadInt32(&p.cap)) || p.Workers() == 0 {
-		p.run()
-	}
+	p.addTask(&Task{fn: f})
 }
 
 func (p *wokerpool) NewWaitGroup() *WaitGroup {
@@ -318,34 +253,26 @@ func (p *wokerpool) NewErrorGroupWithContext(ctx context.Context) (*ErrorGroup, 
 	return eg, ctx
 }
 
-func (p *wokerpool) GoWithContext(ctx context.Context, f func(ctx context.Context)) {
-	if atomic.LoadInt32(&p.closed) == 1 {
-		logger.Error("cannot submit task to closed worker pool")
-		return
-	}
-
-	task := &Task{
-		fn: func() {
-			f(ctx)
-		},
-		ctx: ctx,
-	}
-
-	p.addTask(task)
-	if (p.taskNum() >= p.scaleThreshold && p.Workers() < atomic.LoadInt32(&p.cap)) || p.Workers() == 0 {
-		p.run()
-	}
+func (p *wokerpool) GoWithContext(ctx context.Context, f func(context.Context)) {
+	p.addTask(&Task{fn: func() { f(ctx) }, ctx: ctx})
 }
 
-func (p *wokerpool) addTask(task *Task) {
+// 检查关闭、入队和扩容在同一把锁下完成，Close 之后不再向空 WaitGroup 添加 worker。
+func (p *wokerpool) addTask(task *Task) bool {
 	p.taskLock.Lock()
-	defer p.taskLock.Unlock()
-	p.tasks.PushBack(task)
-	// non-blocking signal: if taskCh already has a pending signal, skip
-	select {
-	case p.taskCh <- struct{}{}:
-	default:
+	if p.closed {
+		p.taskLock.Unlock()
+		logger.Error("cannot submit task to closed worker pool")
+		return false
 	}
+	p.tasks.PushBack(task)
+	n := p.Workers()
+	if n == 0 || (n < p.cap && p.tasks.Len() >= p.scaleThreshold) {
+		p.run()
+	}
+	p.ready.Signal()
+	p.taskLock.Unlock()
+	return true
 }
 
 func (p *wokerpool) taskNum() int {
@@ -361,49 +288,40 @@ func (p *wokerpool) PendingTasks() int {
 func (p *wokerpool) popTask() *Task {
 	p.taskLock.Lock()
 	defer p.taskLock.Unlock()
+	for !p.closed && p.tasks.Len() == 0 {
+		p.ready.Wait()
+	}
 	el := p.tasks.Front()
 	if el == nil {
 		return nil
 	}
-	p.tasks.Remove(el)
-	return el.Value.(*Task)
+	return p.tasks.Remove(el).(*Task)
 }
 
+// 调用 run 时须持有 taskLock。
 func (p *wokerpool) run() {
 	atomic.AddInt32(&p.workerNum, 1)
-	p.wg.Add(1) // 为优雅关闭添加计数
-
+	p.wg.Add(1)
 	go func() {
+		defer p.wg.Done()
 		defer func() {
-			atomic.AddInt32(&p.workerNum, -1)
-			p.wg.Done() // worker 完成时减少计数
+			p.taskLock.Lock()
+			// 任务调用 runtime.Goexit 时，最后一个 worker 仍需把队列交给后继。
+			// 在本 worker 的 Done 前添加后继，Close 不会提前返回。
+			if atomic.AddInt32(&p.workerNum, -1) == 0 && p.tasks.Len() > 0 {
+				p.run()
+			}
+			p.taskLock.Unlock()
 		}()
-
 		for {
-			// drain all available tasks before waiting for the next signal
-			for {
-				task := p.popTask()
-				if task == nil {
-					break
-				}
-				// 检查任务上下文是否已取消
-				if task.ctx != nil {
-					select {
-					case <-task.ctx.Done():
-						continue
-					default:
-					}
-				}
-				p.executeTask(task)
-			}
-
-			// no tasks left: wait for a new task signal or close
-			select {
-			case <-p.closeCh:
+			task := p.popTask()
+			if task == nil {
 				return
-			case <-p.taskCh:
-				// a new task was enqueued, loop back to drain
 			}
+			if task.ctx != nil && task.ctx.Err() != nil {
+				continue
+			}
+			p.executeTask(task)
 		}
 	}()
 }
@@ -431,12 +349,14 @@ func (p *wokerpool) Close() error {
 // CloseWithTimeout 带超时的关闭协程池
 func (p *wokerpool) CloseWithTimeout(timeout time.Duration) error {
 	// 设置关闭标志
-	if !atomic.CompareAndSwapInt32(&p.closed, 0, 1) {
+	p.taskLock.Lock()
+	if p.closed {
+		p.taskLock.Unlock()
 		return fmt.Errorf("worker pool already closed")
 	}
-
-	// 关闭信号通道，通知所有 worker 退出
-	close(p.closeCh)
+	p.closed = true
+	p.ready.Broadcast()
+	p.taskLock.Unlock()
 
 	if timeout > 0 {
 		done := make(chan struct{})

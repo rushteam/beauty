@@ -14,8 +14,11 @@ package idempotencykey
 import (
 	"bytes"
 	"net/http"
+	"strconv"
+	"sync/atomic"
 	"time"
 
+	"github.com/rushteam/beauty/pkg/internal/replaykey"
 	"github.com/rushteam/beauty/pkg/store/idempotency"
 )
 
@@ -33,8 +36,10 @@ type cached struct {
 
 type config struct {
 	ttl        time.Duration
+	namespace  string
 	requireKey bool
 	methods    map[string]bool
+	scope      func(*http.Request) string
 }
 
 // Option 配置中间件。
@@ -50,7 +55,10 @@ func WithRequireKey(v bool) Option {
 	return func(c *config) { c.requireKey = v }
 }
 
-// Middleware 返回幂等中间件。
+// WithScope 在默认身份、主机、方法、路径和幂等键之外增加隔离字段，例如可信租户 ID。
+func WithScope(scope func(*http.Request) string) Option { return func(c *config) { c.scope = scope } }
+
+// Middleware 返回幂等中间件。应在身份认证和访问控制之后执行。
 func Middleware(opts ...Option) func(http.Handler) http.Handler {
 	cfg := config{
 		ttl: 10 * time.Minute,
@@ -62,41 +70,52 @@ func Middleware(opts ...Option) func(http.Handler) http.Handler {
 	for _, o := range opts {
 		o(&cfg)
 	}
+	// 每个工厂只启动一个清扫任务，各处理器独立复用响应。
 	store := idempotency.New[cached](idempotency.WithTTL(cfg.ttl))
-
+	var seq atomic.Uint64
 	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !cfg.methods[r.Method] {
-				next.ServeHTTP(w, r)
-				return
-			}
-			key := r.Header.Get(Header)
-			if key == "" {
-				if cfg.requireKey {
-					http.Error(w, "missing Idempotency-Key", http.StatusBadRequest)
-					return
-				}
-				next.ServeHTTP(w, r)
-				return
-			}
-
-			result, err, shared := store.Do(key, func() (cached, error) {
-				rec := &recorder{header: make(http.Header), status: http.StatusOK}
-				next.ServeHTTP(rec, r)
-				c := cached{
-					Status: rec.status,
-					Header: cloneHop(rec.header),
-					Body:   append([]byte(nil), rec.buf.Bytes()...),
-				}
-				if c.Status >= 500 {
-					return c, errNotCached
-				}
-				return c, nil
-			})
-			// 无论成功缓存还是 5xx 不缓存，result 都带有本次（或并发首个）响应快照。
-			writeCached(w, result, shared && err == nil)
-		})
+		local := cfg
+		local.namespace = strconv.FormatUint(seq.Add(1), 10) + ":"
+		return wrap(local, store, next)
 	}
+}
+
+func wrap(cfg config, store *idempotency.Store[cached], next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !cfg.methods[r.Method] {
+			next.ServeHTTP(w, r)
+			return
+		}
+		key := r.Header.Get(Header)
+		if key == "" {
+			if cfg.requireKey {
+				http.Error(w, "missing Idempotency-Key", http.StatusBadRequest)
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		key = cfg.namespace + replaykey.Key(r, r.Method, r.URL.RequestURI(), key, cfg.scope)
+		result, err, shared := store.Do(key, func() (cached, error) {
+			rec := &recorder{header: make(http.Header), status: http.StatusOK}
+			next.ServeHTTP(rec, r)
+			c := cached{
+				Status: rec.status,
+				Header: cloneHop(rec.header),
+				Body:   append([]byte(nil), rec.buf.Bytes()...),
+			}
+			if c.Status >= 500 {
+				return c, errNotCached
+			}
+			return c, nil
+		})
+		if err != nil && err != errNotCached {
+			http.Error(w, "idempotent request aborted", http.StatusServiceUnavailable)
+			return
+		}
+		writeCached(w, result, shared && err == nil)
+	})
 }
 
 var errNotCached = errSentinel("not cached")
@@ -134,8 +153,21 @@ type recorder struct {
 	header http.Header
 	buf    bytes.Buffer
 	status int
+	wrote  bool
 }
 
-func (r *recorder) Header() http.Header         { return r.header }
-func (r *recorder) WriteHeader(code int)        { r.status = code }
-func (r *recorder) Write(b []byte) (int, error) { return r.buf.Write(b) }
+func (r *recorder) Header() http.Header { return r.header }
+func (r *recorder) WriteHeader(code int) {
+	if r.wrote {
+		return
+	}
+	if code < 100 || code > 999 {
+		panic("invalid HTTP status")
+	}
+	if code < 200 && code != http.StatusSwitchingProtocols {
+		return
+	}
+	r.status = code
+	r.wrote = true
+}
+func (r *recorder) Write(b []byte) (int, error) { r.wrote = true; return r.buf.Write(b) }

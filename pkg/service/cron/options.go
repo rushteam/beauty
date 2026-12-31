@@ -2,6 +2,7 @@ package cron
 
 import (
 	"context"
+	"time"
 
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
@@ -60,5 +61,15 @@ func WithLeaderElector(elector dlock.Elector, key string) CronOptions {
 	return func(c *Cron) {
 		c.elector = elector
 		c.electionKey = key
+	}
+}
+
+// WithShutdownTimeout 设置非选主模式等待运行中任务退出的上限，默认 30 秒。
+// 选主模式在释放领导权前仍需等待任务退出。任务应响应上下文取消。
+func WithShutdownTimeout(d time.Duration) CronOptions {
+	return func(s *Cron) {
+		if d > 0 {
+			s.shutdownTimeout = d
+		}
 	}
 }

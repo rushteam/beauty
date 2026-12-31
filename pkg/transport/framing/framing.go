@@ -148,7 +148,10 @@ func (c *Codec) WriteFrame(w io.Writer, payload []byte) error {
 	buf := make([]byte, c.headerSize+len(payload))
 	c.putHeader(buf[:c.headerSize], len(payload))
 	copy(buf[c.headerSize:], payload)
-	_, err := w.Write(buf)
+	n, err := w.Write(buf)
+	if err == nil && n != len(buf) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
@@ -164,7 +167,8 @@ func (c *Codec) ReadFrame(r io.Reader) ([]byte, error) {
 		return nil, err // io.EOF / io.ErrUnexpectedEOF / 其他
 	}
 	n := c.readHeader(hdr)
-	if n > c.limit() {
+	// 32 位平台上 uint32 的高位可能使 int 转换结果为负。
+	if n < 0 || n > c.limit() {
 		return nil, fmt.Errorf("%w: %d > %d", ErrFrameTooLarge, n, c.limit())
 	}
 	if n == 0 {

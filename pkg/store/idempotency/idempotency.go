@@ -1,24 +1,18 @@
-// Package idempotency 提供幂等执行原语:同一 key 的重复请求只执行一次,
-// 后续请求(含并发)复用首次结果,直到该 key 过期。
+// Package idempotency 按键合并执行或复用结果，适用于请求重试和消息重投。
 //
-// 解决的问题:网络重试 / 客户端重发 / 消息重投会让同一逻辑操作执行多次——
-// 抽卡重复扣钱、充值重复到账、发奖重复发放。给每次操作分配一个幂等 key
-// (订单号 / 请求 ID / txID),用本原语包住执行体,重复 key 不再重复执行。
+// # Do
 //
-// 提供两套 API:
+// 内存模式下并发调用等待首个结果。共享存储模式下先计算再用 SetNX 写入，
+// 并发未命中可能执行多次，适合纯计算。
 //
-// # Do(key, fn) — 计算包裹式(fn→SETNX,at-least-once)
+// # AcquireGuard
 //
-//   - 去重(dedup):key 已有完成结果 → 直接返回缓存的结果,不再执行 fn;
-//   - 并发合并(singleflight):同一 key 多个请求同时到达 → 只有一个执行 fn,
-//     其余阻塞等待同一结果,避免"缓存击穿式"重复执行。
-//   - 适用于纯计算/确定性操作。
+// 先占位再执行，凭本次获得的 Guard 提交或释放。占位过期后，旧句柄无法覆盖
+// 新结果。持久化副作用仍需在目标系统保证唯一性。
 //
-// # Acquire/Commit/Release — SETNX-first 守卫式(SETNX→fn,at-most-once)
+// # Acquire / Commit / Release
 //
-//   - Acquire 先用 SETNX 原子占位,确保并发只有一个调用方获得执行权;
-//   - 获得执行权后执行业务逻辑,成功调 Commit 写入结果,失败调 Release 释放占位;
-//   - 适用于有外部副作用的操作(DB 事务、RPC、消息发送),避免重复执行。
+// 兼容旧调用方的按键接口。无法区分同一键前后两次旧式占位，推荐使用 AcquireGuard。
 //
 // 结果按 TTL 过期(默认 10 分钟),到点后同 key 可重新执行。fn 返回 error 时
 // 默认不缓存(允许重试);可用 WithCacheErrors 改为连错误一起缓存(适合
@@ -28,6 +22,7 @@
 package idempotency
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,15 +37,23 @@ import (
 // 调用方应稍后重试或直接返回繁忙提示。
 var ErrConflict = errors.New("idempotency: key is being processed by another caller")
 
+// ErrAborted 表示本次执行异常中断或占位已释放，等待者未获得有效结果。
+var ErrAborted = errors.New("idempotency: execution aborted")
+
 // processingPlaceholder 是 store 模式中 Acquire 写入的占位标记。
-var processingPlaceholder = []byte("__processing__")
+const processingPlaceholder = "__processing__"
+
+func processing(b []byte) bool {
+	return string(b) == processingPlaceholder || bytes.HasPrefix(b, []byte(processingPlaceholder+":"))
+}
 
 // entry 一条幂等记录。done 关闭后 result/err 才可读(happens-before 由 channel 保证)。
 type entry[T any] struct {
+	guard  string        // 占位凭证，空字符串表示 Do 或已完成
 	done   chan struct{} // 执行完成信号,关闭后 result/err 可读
 	result T
 	err    error
-	expiry int64 // unix nano,到期点(执行完成后才设定)
+	expiry int64 // unix nano,带凭证的占位及已完成结果的到期时间
 }
 
 // config 配置。
@@ -81,8 +84,8 @@ func WithGCInterval(d time.Duration) Option { return func(c *config) { c.gcInter
 // 结果用 JSON 序列化后存入 store(故 T 须可被 encoding/json 编解码)。
 //
 // 语义差异(务必知悉):内存模式提供"去重 + 并发单飞(阻塞等待首次结果)";
-// store 模式只提供**去重 + 复用已完成结果**——用 SetNX 抢占执行权,抢到的执行 fn
-// 并写回结果,没抢到的**不阻塞等待**,而是读已有结果(若尚未写完则自己执行一次)。
+// store 模式的 Do 先读缓存，未命中时执行 fn 后用 SetNX 写入。
+// 若读到 Acquire 的占位则返回 ErrConflict，不执行 fn。
 // 即:跨实例的并发同 key 可能各自执行一次,幂等性由"结果最终以 key 唯一存储 + 复用"
 // 保证,而非"全局只执行一次"。要严格单飞请在 fn 内配合分布式锁,或接受此 at-least-once
 // 语义(这正是幂等键要求业务操作本身可安全重试的原因)。
@@ -130,7 +133,7 @@ func New[T any](opts ...Option) *Store[T] {
 // storeKey 幂等键在 store 里的键名。
 func (s *Store[T]) storeKey(key string) string { return "idem:" + key }
 
-// doStore 是 store 模式的 Do:SetNX 抢占执行权,读回/写入 JSON 序列化的结果。
+// doStore 是 store 模式的 Do，先计算后由 SetNX 保存 JSON 结果。
 func (s *Store[T]) doStore(key string, fn func() (T, error)) (T, error, bool) {
 	ctx := context.Background()
 	sk := s.storeKey(key)
@@ -142,6 +145,10 @@ func (s *Store[T]) doStore(key string, fn func() (T, error)) (T, error, bool) {
 		r, e := fn()
 		return r, e, false
 	} else if ok {
+		if processing(b) {
+			var zero T
+			return zero, ErrConflict, false
+		}
 		var v T
 		if err := json.Unmarshal(b, &v); err != nil {
 			s.reportErr("unmarshal", key, err)
@@ -167,6 +174,10 @@ func (s *Store[T]) doStore(key string, fn func() (T, error)) (T, error, bool) {
 	} else if !ok {
 		// 已有人先写入:复用那份结果,保证同 key 全局一致。
 		if eb, found, gErr := s.cfg.store.Get(ctx, sk); gErr == nil && found {
+			if processing(eb) {
+				var zero T
+				return zero, ErrConflict, false
+			}
 			var v T
 			if json.Unmarshal(eb, &v) == nil {
 				return v, nil, true
@@ -194,9 +205,14 @@ func (s *Store[T]) Do(key string, fn func() (T, error)) (result T, err error, sh
 	if s.cfg.store != nil {
 		return s.doStore(key, fn)
 	}
-	now := time.Now().UnixNano()
 	s.mu.Lock()
+	now := time.Now().UnixNano()
+	s.expireGuardLocked(key, now)
 	if e, ok := s.items[key]; ok {
+		if e.guard != "" && e.guard != processingPlaceholder {
+			s.mu.Unlock()
+			return result, ErrConflict, false
+		}
 		select {
 		case <-e.done:
 			// 已完成:未过期则复用;已过期则删除并走新执行。
@@ -233,7 +249,8 @@ func (s *Store[T]) Do(key string, fn func() (T, error)) (result T, err error, sh
 				delete(s.items, key)
 			}
 			s.mu.Unlock()
-			close(e.done) // 唤醒等待者(它们会读到零值 + nil err;panic 场景本就异常)
+			e.err = ErrAborted
+			close(e.done)
 		}
 	}()
 	result, err = fn()
@@ -283,7 +300,7 @@ func (s *Store[T]) Get(key string) (T, bool) {
 	}
 	select {
 	case <-e.done:
-		if e.expiry != 0 && time.Now().UnixNano() >= e.expiry {
+		if e.expiry == 0 || time.Now().UnixNano() >= e.expiry {
 			return zero, false
 		}
 		return e.result, true
@@ -328,6 +345,9 @@ func (s *Store[T]) gc() {
 			now := time.Now().UnixNano()
 			s.mu.Lock()
 			for k, e := range s.items {
+				if s.expireGuardLocked(k, now) {
+					continue
+				}
 				// 只清已完成的记录:done 关闭建立对 expiry 写入的 happens-before,
 				// 避免与 Do 中锁外写 expiry 竞争;执行中的记录(done 未关)跳过。
 				select {
@@ -345,71 +365,50 @@ func (s *Store[T]) gc() {
 	}
 }
 
-// ---- Guard API: Acquire / Commit / Release ----
-//
-// 适用于有外部副作用的操作(DB 事务、RPC、消息发送)。
-// 与 Do() 的区别:先 SETNX 占位再执行业务逻辑(at-most-once),而非先执行再写结果。
-//
-// 典型用法:
-//
-//	cached, err := store.Acquire("order:1001")
-//	if err != nil {         // ErrConflict 或瞬时错误
-//	    return err
-//	}
-//	if cached != nil {      // 幂等命中,直接返回缓存结果
-//	    return *cached, nil
-//	}
-//	// 获得执行权——执行有副作用的业务逻辑
-//	result, err := doBizLogic()
-//	if err != nil {
-//	    store.Release("order:1001") // 释放占位,允许后续重试
-//	    return err
-//	}
-//	store.Commit("order:1001", result) // 写入最终结果
-//	return result, nil
-
-// Acquire 原子占位:
+// Acquire 原子占位。共享存储的占位按 TTL 过期，调用方必须在期限内结束操作。
+// 仅凭 key 无法区分过期重占后的新持有者，禁止对过期占位迟到提交或释放。
+// 新代码推荐使用 AcquireGuard。不要混用 Do 和 Acquire 对同一 key 发起有副作用的并发操作。
 //   - 返回 (nil, nil):成功获得执行权,调用方应执行业务逻辑,完成后调 Commit 或 Release;
 //   - 返回 (*T, nil):已有已提交结果(幂等命中),直接使用;
 //   - 返回 (nil, ErrConflict):另一个调用方正在处理中(占位存在但尚未提交)。
 func (s *Store[T]) Acquire(key string) (*T, error) {
 	if s.cfg.store != nil {
-		return s.acquireStore(key)
+		return s.acquireStore(context.Background(), key, processingPlaceholder)
 	}
-	return s.acquireMemory(key)
+	return s.acquireMemory(context.Background(), key, processingPlaceholder)
 }
 
 // Commit 写入最终结果,替换占位。key 必须先经 Acquire 获得执行权。
 func (s *Store[T]) Commit(key string, value T) {
-	if s.cfg.store != nil {
-		s.commitStore(key, value)
-		return
-	}
-	s.commitMemory(key, value)
+	_ = s.finish(context.Background(), key, processingPlaceholder, &value)
 }
 
-// Release 释放占位(业务失败时调用),允许后续请求重新 Acquire。
+// Release 释放 Acquire 创建的占位。AcquireGuard 的占位只能通过对应的 Guard 释放。
 func (s *Store[T]) Release(key string) {
-	if s.cfg.store != nil {
-		s.releaseStore(key)
-		return
-	}
-	s.releaseMemory(key)
+	_ = s.finish(context.Background(), key, processingPlaceholder, nil)
 }
 
 // ---- 内存模式实现 ----
 
-func (s *Store[T]) acquireMemory(key string) (*T, error) {
-	now := time.Now().UnixNano()
+func (s *Store[T]) acquireMemory(ctx context.Context, key, owner string) (*T, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	now := time.Now().UnixNano()
+	s.expireGuardLocked(key, now)
 
 	if e, ok := s.items[key]; ok {
 		select {
 		case <-e.done:
 			// 已完成:未过期则复用,已过期则淘汰并允许重新占位。
 			if e.expiry == 0 || now < e.expiry {
-				return &e.result, nil
+				if e.err != nil {
+					return nil, e.err
+				}
+				result := e.result
+				return &result, nil
 			}
 			delete(s.items, key)
 		default:
@@ -418,47 +417,21 @@ func (s *Store[T]) acquireMemory(key string) (*T, error) {
 		}
 	}
 	// 占位:创建 entry,done 未关闭表示处理中。
-	s.items[key] = &entry[T]{done: make(chan struct{})}
+	e := &entry[T]{done: make(chan struct{}), guard: owner}
+	if owner != processingPlaceholder {
+		e.expiry = now + int64(s.cfg.ttl)
+	}
+	s.items[key] = e
 	return nil, nil
-}
-
-func (s *Store[T]) commitMemory(key string, value T) {
-	s.mu.Lock()
-	e, ok := s.items[key]
-	s.mu.Unlock()
-	if !ok {
-		return
-	}
-	e.result = value
-	e.expiry = time.Now().Add(s.cfg.ttl).UnixNano()
-	close(e.done)
-}
-
-func (s *Store[T]) releaseMemory(key string) {
-	s.mu.Lock()
-	e, ok := s.items[key]
-	if ok {
-		delete(s.items, key)
-	}
-	s.mu.Unlock()
-	if ok {
-		// 唤醒任何通过 Do() 在等待此 entry 的 goroutine(它们会看到被清理的记录)。
-		select {
-		case <-e.done:
-		default:
-			close(e.done)
-		}
-	}
 }
 
 // ---- Store 模式实现 ----
 
-func (s *Store[T]) acquireStore(key string) (*T, error) {
-	ctx := context.Background()
+func (s *Store[T]) acquireStore(ctx context.Context, key, owner string) (*T, error) {
 	sk := s.storeKey(key)
 
 	// SETNX 占位:写入 placeholder。
-	acquired, err := s.cfg.store.SetNX(ctx, sk, processingPlaceholder, s.cfg.ttl)
+	acquired, err := s.cfg.store.SetNX(ctx, sk, []byte(owner), s.cfg.ttl)
 	if err != nil {
 		s.reportErr("setnx", key, err)
 		return nil, fmt.Errorf("idempotency: acquire store error: %w", err)
@@ -477,7 +450,7 @@ func (s *Store[T]) acquireStore(key string) (*T, error) {
 		// 键刚好过期/被删,按冲突处理(调用方可立即重试)。
 		return nil, ErrConflict
 	}
-	if string(b) == string(processingPlaceholder) {
+	if processing(b) {
 		return nil, ErrConflict
 	}
 	// 已提交的 JSON 结果。
@@ -487,24 +460,4 @@ func (s *Store[T]) acquireStore(key string) (*T, error) {
 		return nil, fmt.Errorf("idempotency: unmarshal cached result: %w", err)
 	}
 	return &v, nil
-}
-
-func (s *Store[T]) commitStore(key string, value T) {
-	ctx := context.Background()
-	sk := s.storeKey(key)
-	b, err := json.Marshal(value)
-	if err != nil {
-		s.reportErr("marshal", key, err)
-		return
-	}
-	if err := s.cfg.store.Set(ctx, sk, b, s.cfg.ttl); err != nil {
-		s.reportErr("set", key, err)
-	}
-}
-
-func (s *Store[T]) releaseStore(key string) {
-	ctx := context.Background()
-	if err := s.cfg.store.Delete(ctx, s.storeKey(key)); err != nil {
-		s.reportErr("delete", key, err)
-	}
 }

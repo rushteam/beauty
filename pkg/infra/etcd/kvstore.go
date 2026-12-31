@@ -58,10 +58,7 @@ func leaseSeconds(ttl time.Duration) int64 {
 	if ttl <= 0 {
 		return 0
 	}
-	if sec := int64(ttl / time.Second); sec >= 1 {
-		return sec
-	}
-	return 1
+	return 1 + int64((ttl-1)/time.Second)
 }
 
 // grant 申请一个 ttl 秒的 lease;sec<=0 返回 0(clientv3.NoLease)。
@@ -225,3 +222,32 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 }
 
 var _ kvstore.Store = (*Store)(nil)
+
+var _ kvstore.ConditionalStore = (*Store)(nil)
+
+func (s *Store) CompareAndSwap(ctx context.Context, key string, old, value []byte, ttl time.Duration) (bool, error) {
+	lease, err := s.grant(ctx, leaseSeconds(ttl))
+	if err != nil {
+		return false, err
+	}
+	ok, err := s.compare(ctx, key, old, clientv3.OpPut(s.k(key), string(value), clientv3.WithLease(lease)))
+	// RPC 错误时事务结果未知，不能撤销可能已绑定成功的租约。
+	if err == nil && !ok && lease != clientv3.NoLease {
+		_, _ = s.client.Revoke(ctx, lease)
+	}
+	return ok, err
+}
+func (s *Store) CompareAndDelete(ctx context.Context, key string, old []byte) (bool, error) {
+	return s.compare(ctx, key, old, clientv3.OpDelete(s.k(key)))
+}
+func (s *Store) compare(ctx context.Context, key string, old []byte, op clientv3.Op) (bool, error) {
+	k := s.k(key)
+	result, err := s.client.Txn(ctx).If(
+		clientv3.Compare(clientv3.Version(k), ">", 0),
+		clientv3.Compare(clientv3.Value(k), "=", string(old)),
+	).Then(op).Commit()
+	if err != nil {
+		return false, err
+	}
+	return result.Succeeded, nil
+}

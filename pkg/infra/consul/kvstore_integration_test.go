@@ -44,3 +44,33 @@ func TestIntegration_Store(t *testing.T) {
 		t.Fatalf("setnx#2 = %v, %v", ok, err)
 	}
 }
+
+func TestIntegration_ConditionalStore(t *testing.T) {
+	client, err := api.NewClient(&api.Config{Address: consulAddr(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	s := beautyconsul.NewStore(client, beautyconsul.WithStoreKeyPrefix("beauty-test/guard/"))
+	k := "k-" + time.Now().Format("150405.000000000")
+	defer s.Delete(ctx, k)
+	if err := s.Set(ctx, k, []byte("old"), time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if ok, err := s.CompareAndSwap(ctx, k, []byte("old"), []byte("wrong"), time.Minute); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := s.SetNX(ctx, k, []byte("new"), time.Minute); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := s.CompareAndDelete(ctx, k, []byte("old")); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := s.CompareAndSwap(ctx, k, []byte("new"), []byte("done"), time.Minute); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := s.CompareAndDelete(ctx, k, []byte("done")); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+}

@@ -2,6 +2,7 @@
 package consul
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -286,3 +287,21 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 }
 
 var _ kvstore.Store = (*Store)(nil)
+
+var _ kvstore.ConditionalStore = (*Store)(nil)
+
+// 比较载荷后携带 ModifyIndex 更新，读写之间出现替换或重建时 CAS 失败。
+func (s *Store) CompareAndSwap(ctx context.Context, key string, old, value []byte, ttl time.Duration) (bool, error) {
+	payload, _, index, state, err := s.read(ctx, key, false)
+	if err != nil || state != stAlive || !bytes.Equal(payload, old) {
+		return false, err
+	}
+	return s.cas(ctx, key, value, expiryAt(ttl), index)
+}
+func (s *Store) CompareAndDelete(ctx context.Context, key string, old []byte) (bool, error) {
+	payload, _, index, state, err := s.read(ctx, key, false)
+	if err != nil || state != stAlive || !bytes.Equal(payload, old) {
+		return false, err
+	}
+	return s.kv.DeleteCAS(ctx, s.k(key), index)
+}

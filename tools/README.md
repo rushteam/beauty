@@ -4,6 +4,8 @@ Beauty Framework 是一个现代化的Go微服务开发框架，提供完整的�
 
 ## ✨ 主要特性
 
+- [控制接口与终端提示](../docs/control.zh-CN.md) 支持 `ctl list/describe/call/events`、`dev --watch --status --resume` 与 `build --status`。
+
 - 🚀 **快速项目生成** - 一键创建多种类型的微服务项目
 - 📡 **API解析** - 支持Protobuf和传统API定义格式
 - 🔧 **代码生成** - 自动生成gRPC、HTTP、客户端代码

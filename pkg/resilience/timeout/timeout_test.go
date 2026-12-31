@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -125,4 +126,24 @@ func TestDoValue_FastReturn(t *testing.T) {
 	if time.Since(start) > time.Second {
 		t.Fatal("Did not return immediately on success")
 	}
+}
+
+func TestExpiredDoesNotStartWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, d := range []time.Duration{0, -time.Second, time.Second} {
+			ctx, cancel := context.WithCancel(t.Context())
+			want := ErrTimeout
+			if d > 0 {
+				cancel()
+				want = context.Canceled
+			}
+			called := false
+			err := Do(ctx, d, func(context.Context) error { called = true; return nil })
+			synctest.Wait()
+			cancel()
+			if !errors.Is(err, want) || called {
+				t.Errorf("d=%v err=%v called=%v", d, err, called)
+			}
+		}
+	})
 }

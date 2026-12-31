@@ -240,7 +240,7 @@ Prometheus + Grafana with `docker compose up` and ships a ready-made dashboard
 - [`docs/README.md`](docs/README.md) — **documentation index**: every topic with its package, example, and Chinese / English versions.
 - [`docs/getting-started.md`](docs/getting-started.md) — **Getting Started** (15-minute tutorial, English).
 - [`docs/`](docs) — configuration, middleware, discovery, logging, realtime, and more. Every Chinese doc has an English translation (`*-en.md`).
-- [`tools/README.md`](tools/README.md) — the `beauty` CLI: `new`, `add` (handler / job / middleware / connect / contrib), `api`, `dev`, `doctor`, `build`.
+- [`tools/README.md`](tools/README.md) — the `beauty` CLI: `new`, `add` (handler / job / middleware / connect / contrib), `api`, `dev`, `doctor`, `build`, [`ctl`](docs/control.zh-CN.md).
 - [`docs/case-study-template.md`](docs/case-study-template.md) — template for documenting production deployments.
 - [`docs/k8s-rbac.md`](docs/k8s-rbac.md) — k8s RBAC / ServiceAccount setup guide (leader election + config center).
 - [`docs/cross-service-interop.md`](docs/cross-service-interop.md) — cross-service interop: how non-Beauty services discover and call Beauty gRPC services.

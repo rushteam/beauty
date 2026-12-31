@@ -175,31 +175,31 @@ func (b *Breaker) Do(fn func() error) error {
 	b.mu.Lock()
 	b.checkStateTransition()
 
-	switch b.state {
-	case StateOpen:
+	half := b.state == StateHalfOpen
+	if b.state == StateOpen || (half && b.halfInflight+b.halfSucc+b.halfFail >= b.cfg.halfOpenMax) {
 		b.mu.Unlock()
 		return ErrCircuitOpen
-
-	case StateHalfOpen:
-		if b.halfInflight+b.halfSucc+b.halfFail >= b.cfg.halfOpenMax {
-			b.mu.Unlock()
-			return ErrCircuitOpen
-		}
-		b.halfInflight++
-		epoch := b.epoch
-		b.mu.Unlock()
-		err := fn()
-		b.recordHalfOpen(err, epoch)
-		return err
-
-	default: // Closed
-		epoch := b.epoch
-		b.mu.Unlock()
-		err := fn()
-		b.recordClosed(err, epoch)
-		return err
 	}
+	if half {
+		b.halfInflight++
+	}
+	epoch := b.epoch
+	b.mu.Unlock()
+
+	// panic 或 Goexit 时仍按失败结算探针，原 panic 继续向调用方传播。
+	err := errAborted
+	defer func() {
+		if half {
+			b.recordHalfOpen(err, epoch)
+		} else {
+			b.recordClosed(err, epoch)
+		}
+	}()
+	err = fn()
+	return err
 }
+
+var errAborted = errors.New("circuitbreaker: call aborted")
 
 func (b *Breaker) checkStateTransition() {
 	switch b.state {
@@ -247,11 +247,10 @@ func (b *Breaker) recordHalfOpen(err error, epoch uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	b.halfInflight--
-
 	if b.state != StateHalfOpen || b.epoch != epoch {
 		return
 	}
+	b.halfInflight--
 
 	if err != nil {
 		b.halfFail++

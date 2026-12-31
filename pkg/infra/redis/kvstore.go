@@ -140,3 +140,28 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 }
 
 var _ kvstore.Store = (*Store)(nil)
+
+var _ kvstore.ConditionalStore = (*Store)(nil)
+
+var swapScript = redis.NewScript(`
+if redis.call("get", KEYS[1]) ~= ARGV[1] then return 0 end
+if tonumber(ARGV[3]) > 0 then
+ redis.call("set", KEYS[1], ARGV[2], "PX", ARGV[3])
+else
+ redis.call("set", KEYS[1], ARGV[2])
+end
+return 1`)
+
+func (s *Store) CompareAndSwap(ctx context.Context, key string, old, value []byte, ttl time.Duration) (bool, error) {
+	var ms int64
+	if ttl > 0 {
+		ms = 1 + (ttl - 1).Milliseconds()
+	}
+	n, err := swapScript.Run(ctx, s.client, []string{s.k(key)}, old, value, ms).Int64()
+	return n == 1, err
+}
+
+func (s *Store) CompareAndDelete(ctx context.Context, key string, old []byte) (bool, error) {
+	n, err := unlockScript.Run(ctx, s.client, []string{s.k(key)}, old).Int64()
+	return n == 1, err
+}

@@ -6,7 +6,9 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/rushteam/beauty/pkg/resilience/cooldown"
@@ -47,12 +49,22 @@ func main() {
 	im2 := idempotency.New[string](idempotency.WithStore(store))
 	defer im1.Stop()
 	defer im2.Stop()
-	var executed int
-	grant := func() (string, error) { executed++; return "granted", nil }
-	im1.Do("pay:order:1", grant)                 // 实例1 处理
-	_, _, shared := im2.Do("pay:order:1", grant) // 重试打到实例2
-	fmt.Printf("  实际执行次数=%d,实例2 复用结果=%v(重试不重复发放)\n", executed, shared)
+	ctx := context.Background()
+	for i, instance := range []*idempotency.Store[string]{im1, im2} {
+		guard, cached, err := instance.AcquireGuard(ctx, "pay:order:1")
+		if err != nil {
+			log.Fatal(err)
+		}
+		if cached != nil {
+			fmt.Printf("  实例%d 复用结果 %s\n", i+1, *cached)
+			continue
+		}
+		// 实际写入应在目标事务内按订单号去重。确认没有副作用时才可 Release。
+		if err := guard.Commit(ctx, "granted"); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("  实例%d 已提交结果\n", i+1)
+	}
 
-	fmt.Println("\n生产替换:实现 kvstore.Store 接口(每个方法对应一条 Redis 命令),")
-	fmt.Println("传给 WithStore 即可。命令映射见各方法 doc(Incr→INCRBY、SetNX→SET NX 等)。")
+	fmt.Println("\n生产环境可使用实现 kvstore.ConditionalStore 的 Redis、etcd 或 Consul 适配器。")
 }

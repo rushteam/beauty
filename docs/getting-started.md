@@ -333,6 +333,21 @@ shutdown, even when it returns nil.
 
 On shutdown Beauty deregisters first, optionally waits (`beauty.WithShutdownDrainDelay`), then stops the server.
 
+The same drain order applies when only some registries accepted the service. A
+registration failure signals shutdown to peers immediately. A context canceled
+before `Start` skips service startup but still runs `EventAfterRun` cleanup. Once
+`Ready()` has become true, cancellation follows the full shutdown sequence.
+
+HTTP and TCP close remaining connections when their shutdown timeout expires.
+HTTP shutdown cannot close hijacked connections such as upgraded WebSockets.
+Handlers must honor cancellation for work that does not depend on socket I/O.
+
+Cron jobs should observe their handler context. Losing leadership cancels it.
+Without leader election, shutdown waits up to 30 seconds for jobs to finish.
+Set a different positive timeout with `cron.WithShutdownTimeout`. On expiry,
+the Cron service returns `context.DeadlineExceeded`. With election enabled it
+waits for jobs to finish before returning from the leadership callback.
+
 | Concern | API |
 |---------|-----|
 | Register | `beauty.WithRegistry` + `grpcserver.WithServiceName` |

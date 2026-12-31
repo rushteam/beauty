@@ -3,6 +3,7 @@ package dlock
 import (
 	"context"
 	"runtime"
+	"slices"
 	"sync"
 )
 
@@ -52,21 +53,25 @@ func (l *memLock) Unlock(_ context.Context) error {
 	l.once.Do(func() {
 		l.m.mu.Lock()
 		defer l.m.mu.Unlock()
-		kl, ok := l.m.locks[l.key]
-		if !ok {
-			return
-		}
-		if len(kl.waiters) > 0 {
-			// 直接将持有权转移给下一个等待者(held 保持 true)
-			ch := kl.waiters[0]
-			kl.waiters = kl.waiters[1:]
-			close(ch)
-		} else {
-			kl.held = false
-			delete(l.m.locks, l.key)
-		}
+		l.m.handoff(l.key, l.m.locks[l.key])
 	})
 	return nil
+}
+
+// 调用方已持有 m.mu。唤醒时所有权直接留给队首，避免其他调用抢占。
+func (m *Memory) handoff(key string, kl *keyLock) {
+	if kl == nil {
+		return
+	}
+	if len(kl.waiters) == 0 {
+		kl.held = false
+		delete(m.locks, key)
+		return
+	}
+	next := kl.waiters[0]
+	kl.waiters[0] = nil
+	kl.waiters = kl.waiters[1:]
+	close(next)
 }
 
 // Lock 实现 Locker。阻塞式获取,支持 ctx 取消(取消时不会拿到锁)。
@@ -95,13 +100,15 @@ func (m *Memory) Lock(ctx context.Context, key string) (Lock, error) {
 	case <-ctx.Done():
 		// 从等待者队列中移除
 		m.mu.Lock()
+		defer m.mu.Unlock()
 		for i, w := range kl.waiters {
 			if w == ch {
-				kl.waiters = append(kl.waiters[:i], kl.waiters[i+1:]...)
-				break
+				kl.waiters = slices.Delete(kl.waiters, i, i+1)
+				return nil, ctx.Err()
 			}
 		}
-		m.mu.Unlock()
+		// 等待者已出队，说明 Unlock 已把锁交给它。取消路径也要继续移交。
+		m.handoff(key, kl)
 		return nil, ctx.Err()
 	case <-ch:
 		// 被唤醒(held 已由 Unlock 保持为 true),再次检查 ctx
@@ -149,8 +156,8 @@ func (m *Memory) Run(ctx context.Context, key string, onElected func(leaderCtx c
 		}
 		leaderCtx, cancel := context.WithCancel(ctx)
 		func() {
-			defer cancel()
 			defer func() { _ = lock.Unlock(context.WithoutCancel(ctx)) }()
+			defer cancel()
 			defer func() { recover() }()
 			onElected(leaderCtx)
 		}()

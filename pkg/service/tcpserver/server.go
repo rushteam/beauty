@@ -129,6 +129,7 @@ func New(listenAddr string, handler Handler, opts ...Option) *Server {
 		addr:            listenAddr,
 		handler:         handler,
 		ready:           make(chan struct{}),
+		conns:           make(map[net.Conn]struct{}),
 		keepAlive:       15 * time.Second,
 		shutdownTimeout: 30 * time.Second,
 	}
@@ -157,7 +158,9 @@ type Server struct {
 	onClose         func(conn net.Conn)
 
 	activeConns atomic.Int64
-	connWg      sync.WaitGroup
+	connMu      sync.Mutex
+	conns       map[net.Conn]struct{}
+	drained     chan struct{} // 停止 Accept 后，最后一个连接退出时关闭
 }
 
 // Start 监听并服务,ctx 取消时优雅关停。满足 beauty.Service。
@@ -175,7 +178,7 @@ func (s *Server) Start(ctx context.Context) error {
 	close(s.ready)
 	logger.Info("tcp server serve", "addr", s.addr)
 
-	// 关闭时先等 accept 循环退出，避免 connWg.Add 与 Wait 并发。
+	// 关闭时先等 accept 循环退出，确保排空期间不再新增连接。
 	acceptDone := make(chan struct{})
 	go func() {
 		defer close(acceptDone)
@@ -196,8 +199,10 @@ func (s *Server) Start(ctx context.Context) error {
 				_ = tc.SetKeepAlive(true)
 				_ = tc.SetKeepAlivePeriod(s.keepAlive)
 			}
+			s.connMu.Lock()
+			s.conns[conn] = struct{}{}
 			s.activeConns.Add(1)
-			s.connWg.Add(1)
+			s.connMu.Unlock()
 			go s.serve(ctx, conn)
 		}
 	}()
@@ -209,17 +214,30 @@ func (s *Server) Start(ctx context.Context) error {
 	_ = ln.Close()
 	<-acceptDone
 
-	// 等待活跃连接排空
-	done := make(chan struct{})
-	go func() {
-		s.connWg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(s.shutdownTimeout):
-		logger.Warn("tcp server shutdown timeout, connections may be forcefully closed",
-			"active", s.activeConns.Load(), "timeout", s.shutdownTimeout)
+	// 只在关停时等待排空，超时后不再残留等待 handler 的 goroutine。
+	s.connMu.Lock()
+	if len(s.conns) > 0 {
+		s.drained = make(chan struct{})
+	}
+	done := s.drained
+	s.connMu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(s.shutdownTimeout):
+			s.connMu.Lock()
+			remaining := make([]net.Conn, 0, len(s.conns))
+			for conn := range s.conns {
+				remaining = append(remaining, conn)
+			}
+			s.connMu.Unlock()
+			if len(remaining) > 0 {
+				logger.Warn("tcp server shutdown timeout, closing connections", "active", len(remaining), "timeout", s.shutdownTimeout)
+				for _, c := range remaining {
+					_ = c.Close()
+				}
+			}
+		}
 	}
 	logger.Info("tcp server stopped")
 	return nil
@@ -231,8 +249,13 @@ func (s *Server) serve(ctx context.Context, conn net.Conn) {
 			s.onClose(conn)
 		}
 		_ = conn.Close()
+		s.connMu.Lock()
+		delete(s.conns, conn)
 		s.activeConns.Add(-1)
-		s.connWg.Done()
+		if s.drained != nil && len(s.conns) == 0 {
+			close(s.drained)
+		}
+		s.connMu.Unlock()
 	}()
 
 	// 连接预检:准入失败直接关闭,不进入 handler。

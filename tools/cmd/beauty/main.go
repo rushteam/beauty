@@ -11,9 +11,11 @@ import (
 
 	"github.com/rushteam/beauty/tools/internal/cmd/add"
 	"github.com/rushteam/beauty/tools/internal/cmd/api"
+	"github.com/rushteam/beauty/tools/internal/cmd/ctl"
 	"github.com/rushteam/beauty/tools/internal/cmd/dev"
 	"github.com/rushteam/beauty/tools/internal/cmd/doctor"
 	"github.com/rushteam/beauty/tools/internal/cmd/new"
+	"github.com/rushteam/beauty/tools/internal/terminal"
 	"github.com/urfave/cli/v3"
 )
 
@@ -114,6 +116,7 @@ func main() {
 			},
 			add.Command(),
 			doctor.Command(),
+			ctl.Command(),
 			{
 				Name:    "api",
 				Aliases: []string{"a", "parse"},
@@ -156,6 +159,8 @@ func main() {
 				Usage:       "🚀 开发模式运行服务",
 				Description: `在开发模式下运行服务，支持热重载和调试`,
 				Flags: []cli.Flag{
+					&cli.BoolFlag{Name: "status", Usage: "向交互式终端报告状态 (OSC 7501)"},
+					&cli.BoolFlag{Name: "resume", Usage: "允许终端恢复默认配置的热重载命令 (OSC 7577)"},
 					&cli.StringFlag{
 						Name:    "config",
 						Aliases: []string{"c"},
@@ -174,12 +179,15 @@ func main() {
 				Action: func(ctx context.Context, cmd *cli.Command) error {
 					config := cmd.String("config")
 					watch := cmd.Bool("watch")
+					if cmd.Bool("resume") && (!watch || config != "config/dev/app.yaml") {
+						return fmt.Errorf("--resume 仅支持 --watch 和默认配置")
+					}
 					if watch {
 						fmt.Printf("🚀 开发模式(热重载) config=%s\n", config)
 					} else {
 						fmt.Printf("🚀 开发模式运行 config=%s\n", config)
 					}
-					return dev.Action(ctx, config, watch)
+					return dev.Run(ctx, config, watch, terminal.New(cmd.Bool("status"), cmd.Bool("resume")))
 				},
 			},
 			{
@@ -188,6 +196,7 @@ func main() {
 				Usage:       "🔨 构建项目",
 				Description: `构建项目为可执行文件`,
 				Flags: []cli.Flag{
+					&cli.BoolFlag{Name: "status", Usage: "向交互式终端报告状态 (OSC 7501)"},
 					&cli.StringFlag{
 						Name:    "output",
 						Aliases: []string{"o"},
@@ -212,7 +221,7 @@ func main() {
 					}
 
 					c := exec.CommandContext(ctx, "go", "build", "-o", output, ".")
-					c.Env = os.Environ()
+					c.Env = terminal.ChildEnv()
 					if platform != "" {
 						parts := strings.SplitN(platform, "/", 2)
 						if len(parts) == 2 {
@@ -223,9 +232,13 @@ func main() {
 					c.Stderr = os.Stderr
 
 					fmt.Printf("🔨 构建 %s (%s)...\n", output, platform)
+					report := terminal.New(cmd.Bool("status"), false)
+					report.Status("working", "正在构建")
 					if err := c.Run(); err != nil {
+						report.Status("error", "构建失败")
 						return err
 					}
+					report.Status("done", "构建完成")
 					fmt.Printf("✅ 构建完成: %s\n", output)
 					return nil
 				},

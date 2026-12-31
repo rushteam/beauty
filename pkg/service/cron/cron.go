@@ -61,7 +61,8 @@ type Cron struct {
 	entries  map[string][]cron.EntryID
 	runCtx   context.Context
 
-	recoverHandler func(r any)
+	recoverHandler  func(r any)
+	shutdownTimeout time.Duration
 
 	// elector 非 nil 时,Start 只在选主当选期间运行任务(见 WithLeaderElector)。
 	elector     dlock.Elector
@@ -70,9 +71,10 @@ type Cron struct {
 
 func New(opts ...CronOptions) *Cron {
 	c := &Cron{
-		Cron:     cron.New(cron.WithSeconds()),
-		handlers: []cronHandler{},
-		entries:  map[string][]cron.EntryID{},
+		Cron:            cron.New(cron.WithSeconds()),
+		handlers:        []cronHandler{},
+		entries:         map[string][]cron.EntryID{},
+		shutdownTimeout: 30 * time.Second,
 	}
 	for _, o := range opts {
 		o(c)
@@ -116,7 +118,7 @@ func (s *Cron) register(ctx context.Context) {
 	s.runCtx = ctx
 	for _, v := range s.handlers {
 		logger.Info("register cron", slog.String("name", v.Name), slog.String("expr", v.Spec))
-		id, err := s.addEntry(ctx, v)
+		id, err := s.addEntry(v)
 		if err != nil {
 			logger.Error("register cron failed", slog.String("name", v.Name), slog.String("expr", v.Spec), slog.Any("err", err))
 			continue
@@ -125,7 +127,7 @@ func (s *Cron) register(ctx context.Context) {
 	}
 }
 
-func (s *Cron) addEntry(ctx context.Context, v cronHandler) (cron.EntryID, error) {
+func (s *Cron) addEntry(v cronHandler) (cron.EntryID, error) {
 	return s.Cron.AddFunc(v.Spec, func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -136,8 +138,16 @@ func (s *Cron) addEntry(ctx context.Context, v cronHandler) (cron.EntryID, error
 				}
 			}
 		}()
+		// 运行期增删的任务也必须使用当前任期的上下文。
+		s.mu.Lock()
+		ctx := s.runCtx
+		s.mu.Unlock()
+		if ctx == nil || ctx.Err() != nil {
+			return
+		}
 		if err := v.Handler(ctx); err != nil {
 			logger.Error("cron handler failed", slog.Any("err", err))
+			return
 		}
 		logger.Debug("cron handler success", slog.String("date", time.Now().Format("20060102")))
 	})
@@ -165,7 +175,7 @@ func (s *Cron) Add(spec string, handler func(ctx context.Context) error, opts ..
 		s.Cron.Remove(id)
 	}
 	delete(s.entries, h.Name)
-	id, err := s.addEntry(s.runCtx, h)
+	id, err := s.addEntry(h)
 	if err != nil {
 		return err
 	}
@@ -209,14 +219,22 @@ func (s *Cron) Start(ctx context.Context) error {
 	if s.elector == nil {
 		s.Cron.Start()
 		<-ctx.Done()
-		s.Cron.Stop()
-		return nil
+		done := s.Cron.Stop().Done()
+		select {
+		case <-done:
+			return nil
+		case <-time.After(s.shutdownTimeout):
+			return context.DeadlineExceeded
+		}
 	}
 
 	// 选主模式:只在当选期间运行,失去 leader 立即停止并重新参选。
 	// elector.Run 仅在 outer ctx 取消时返回(此时是 ctx.Err()),按 beauty 惯例
 	// "ctx 取消触发的优雅停止"算正常退出,不作为错误上报。
 	err := s.elector.Run(ctx, s.electionKey, func(leaderCtx context.Context) {
+		s.mu.Lock()
+		s.runCtx = leaderCtx
+		s.mu.Unlock()
 		logger.Info("cron: elected as leader, starting jobs", slog.String("key", s.electionKey))
 		s.Cron.Start()
 		<-leaderCtx.Done()

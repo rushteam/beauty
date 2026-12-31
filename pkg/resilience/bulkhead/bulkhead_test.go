@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -122,4 +123,44 @@ func TestContextCancel(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("want context.Canceled, got %v", err)
 	}
+}
+
+func TestCanceledFastPath(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	b := New(1)
+	called := false
+	err := b.Do(ctx, func() error { called = true; return nil })
+	if !errors.Is(err, context.Canceled) || called || b.Rejected() != 1 || b.Available() != 1 {
+		t.Fatalf("err=%v called=%t rejected=%d", err, called, b.Rejected())
+	}
+}
+
+func TestConcurrentQueueLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := New(1, WithQueue(3))
+		release, err := b.Acquire(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		for range 100 {
+			go func() {
+				if _, err := b.Acquire(ctx); err != ErrFull && err != context.Canceled {
+					t.Error(err)
+				}
+			}()
+		}
+		synctest.Wait()
+		if b.Waiting() != 3 || b.Rejected() != 97 {
+			t.Error(b.Waiting(), b.Rejected())
+		}
+		cancel()
+		synctest.Wait()
+		release()
+		if b.Waiting() != 0 || b.InFlight() != 0 || b.Rejected() != 100 {
+			t.Error(b.Waiting(), b.InFlight(), b.Rejected())
+		}
+	})
 }

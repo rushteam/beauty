@@ -1,8 +1,11 @@
 package mq
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 )
 
@@ -14,15 +17,17 @@ import (
 type InProc struct {
 	defaultBuffer int
 
-	mu        sync.Mutex
-	subs      map[string][]*subscription // topic → 订阅
-	rr        map[string]int             // (topic|group) → 轮询计数
-	closed    bool
-	done      chan struct{}
-	closeOnce sync.Once
+	mu     sync.Mutex
+	subs   map[string][]*subscription // topic → 订阅
+	rr     map[groupKey]int           // (topic|group) → 轮询计数
+	closed bool
+	done   chan struct{}
 }
 
+type groupKey struct{ topic, group string }
+
 type subscription struct {
+	ctx   context.Context
 	topic string
 	group string
 	h     Handler
@@ -46,7 +51,7 @@ func NewInProc(opts ...InProcOption) *InProc {
 	b := &InProc{
 		defaultBuffer: 64,
 		subs:          make(map[string][]*subscription),
-		rr:            make(map[string]int),
+		rr:            make(map[groupKey]int),
 		done:          make(chan struct{}),
 	}
 	for _, o := range opts {
@@ -62,18 +67,22 @@ var (
 
 // Subscribe 注册订阅;ctx 取消即解除该订阅并停止其投递 goroutine。
 func (b *InProc) Subscribe(ctx context.Context, topic string, h Handler, opts ...SubscribeOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cfg := ApplySubOptions(opts...)
 	buf := cfg.Buffer
 	if buf <= 0 {
 		buf = b.defaultBuffer
 	}
-	sub := &subscription{topic: topic, group: cfg.Group, h: h, ch: make(chan Message, buf)}
 
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
 		return ErrClosed
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	sub := &subscription{ctx: ctx, topic: topic, group: cfg.Group, h: h, ch: make(chan Message, buf)}
 	b.subs[topic] = append(b.subs[topic], sub)
 	b.mu.Unlock()
 
@@ -83,6 +92,7 @@ func (b *InProc) Subscribe(ctx context.Context, topic string, h Handler, opts ..
 		case <-ctx.Done():
 		case <-b.done:
 		}
+		cancel()
 		b.unsubscribe(sub)
 	}()
 	return nil
@@ -96,6 +106,9 @@ func (b *InProc) deliver(ctx context.Context, sub *subscription) {
 		case <-b.done:
 			return
 		case msg := <-sub.ch:
+			if ctx.Err() != nil {
+				return
+			}
 			if err := sub.h(ctx, msg); err != nil && ctx.Err() == nil {
 				slog.Debug("mq: handler error", "topic", sub.topic, "group", sub.group, "err", err)
 			}
@@ -109,8 +122,14 @@ func (b *InProc) unsubscribe(target *subscription) {
 	subs := b.subs[target.topic]
 	for i, s := range subs {
 		if s == target {
-			b.subs[target.topic] = append(subs[:i], subs[i+1:]...)
+			b.subs[target.topic] = slices.Delete(subs, i, i+1)
 			break
+		}
+	}
+	if target.group != "" {
+		remain := slices.ContainsFunc(b.subs[target.topic], func(s *subscription) bool { return s.group == target.group })
+		if !remain {
+			delete(b.rr, groupKey{target.topic, target.group})
 		}
 	}
 	if len(b.subs[target.topic]) == 0 {
@@ -120,6 +139,9 @@ func (b *InProc) unsubscribe(target *subscription) {
 
 // Publish 把消息投给 topic 的订阅者:非 group 订阅者各投一份(扇出),每个 group 轮询选一个投递。
 func (b *InProc) Publish(ctx context.Context, msg Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -130,6 +152,9 @@ func (b *InProc) Publish(ctx context.Context, msg Message) error {
 	targets := make([]*subscription, 0, len(subs))
 	groups := make(map[string][]*subscription)
 	for _, s := range subs {
+		if s.ctx.Err() != nil {
+			continue
+		}
 		if s.group == "" {
 			targets = append(targets, s) // 扇出
 		} else {
@@ -137,7 +162,7 @@ func (b *InProc) Publish(ctx context.Context, msg Message) error {
 		}
 	}
 	for g, members := range groups { // 每组轮询选一个
-		key := msg.Topic + "|" + g
+		key := groupKey{msg.Topic, g}
 		idx := b.rr[key] % len(members)
 		b.rr[key] = (b.rr[key] + 1) % (1 << 30)
 		targets = append(targets, members[idx])
@@ -145,8 +170,24 @@ func (b *InProc) Publish(ctx context.Context, msg Message) error {
 	b.mu.Unlock()
 
 	for _, s := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// 每个异步订阅者拥有独立载荷，发布者返回后可以复用原始缓冲区。
+		delivery := msg
+		delivery.Body = bytes.Clone(msg.Body)
+		delivery.Headers = maps.Clone(msg.Headers)
 		select {
-		case s.ch <- msg:
+		case s.ch <- delivery:
+		case <-b.done:
+			return ErrClosed
+		case <-s.ctx.Done():
+			// 已退订的目标不再参与投递，继续处理其他扇出目标。
+			select {
+			case <-b.done:
+				return ErrClosed
+			default:
+			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -163,7 +204,8 @@ func (b *InProc) Close() error {
 	}
 	b.closed = true
 	b.subs = make(map[string][]*subscription)
+	b.rr = nil
+	close(b.done)
 	b.mu.Unlock()
-	b.closeOnce.Do(func() { close(b.done) })
 	return nil
 }

@@ -22,6 +22,7 @@ func TestHandler_BatchIdempotent(t *testing.T) {
 	})
 
 	h := offlinesync.New(mux)
+	defer h.Stop()
 	body := []byte(`{"ops":[{"id":"op-1","method":"POST","path":"/api/orders","body":{"sku":"a"}}]}`)
 
 	do := func() offlinesync.Response {

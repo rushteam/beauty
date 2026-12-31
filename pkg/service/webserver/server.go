@@ -203,6 +203,10 @@ func (s *Server) serve(ctx context.Context, ln net.Listener) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
 	defer cancel()
 	err := s.Shutdown(shutdownCtx)
+	if err != nil {
+		// Shutdown 超时后仍保留活跃连接，显式关闭以解除阻塞并取消请求上下文。
+		_ = s.Close()
+	}
 	<-serveDone
 	if serveErr != nil {
 		return serveErr

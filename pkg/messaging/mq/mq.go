@@ -124,6 +124,9 @@ func Retry(attempts int, delay time.Duration) HandlerMiddleware {
 		return func(ctx context.Context, msg Message) error {
 			var err error
 			for i := 0; i < attempts; i++ {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if err = next(ctx, msg); err == nil {
 					return nil
 				}
@@ -190,10 +193,19 @@ func (c *Consumer) Handle(topic string, h Handler, opts ...SubscribeOption) *Con
 
 // Start 订阅所有登记的 topic,然后阻塞到 ctx 取消——满足 beauty.Service。
 func (c *Consumer) Start(ctx context.Context) error {
+	// 订阅中途失败时立即撤销本轮已经创建的订阅。
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	for _, r := range c.regs {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err := c.sub.Subscribe(ctx, r.topic, r.h, r.opts...); err != nil {
 			return fmt.Errorf("mq: subscribe %q: %w", r.topic, err)
 		}
+	}
+	if ctx.Err() != nil {
+		return nil
 	}
 	c.readyOnce.Do(func() { close(c.ready) })
 	<-ctx.Done()

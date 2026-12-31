@@ -123,3 +123,43 @@ func TestServer_GracefulShutdown(t *testing.T) {
 		t.Fatalf("Start returned error: %v", err)
 	}
 }
+
+func TestShutdownTimeoutClosesBlockedRead(t *testing.T) {
+	started := make(chan struct{})
+	exited := make(chan struct{})
+	srv := tcpserver.New("127.0.0.1:0", func(_ context.Context, c net.Conn) {
+		defer close(exited)
+		close(started)
+		_, _ = c.Read(make([]byte, 1))
+	}, tcpserver.WithShutdownTimeout(20*time.Millisecond))
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx) }()
+	select {
+	case <-srv.Ready():
+	case err := <-done:
+		t.Fatal(err)
+	}
+	c, err := net.DialTimeout("tcp", srv.Addr(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("not accepted")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown stuck")
+	}
+	select {
+	case <-exited:
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("socket still open after shutdown deadline")
+	}
+}
